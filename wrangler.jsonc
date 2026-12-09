@@ -7,19 +7,35 @@
   "assets": {
     // The Vite plugin builds the React client into the assets directory.
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/agents/*"]
+    "run_worker_first": ["/agents/*", "/api/*"]
   },
   "ai": { "binding": "AI" },
   "durable_objects": {
-    "bindings": [{ "name": "MeetingRoomAgent", "class_name": "MeetingRoomAgent" }]
+    "bindings": [
+      { "name": "MeetingRoomAgent", "class_name": "MeetingRoomAgent" },
+      // One instance ("global") counts today's meetings and neurons for the whole app.
+      { "name": "DailyBudget", "class_name": "DailyBudget" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MeetingRoomAgent"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["MeetingRoomAgent"] },
+    { "tag": "v2", "new_sqlite_classes": ["DailyBudget"] }
+  ],
   "vars": {
     // "default" is created automatically on first use. Create your own gateway
     // in the dashboard (AI > AI Gateway) and put its id here to separate logs.
     "AI_GATEWAY_ID": "default",
     // Tests set this to "true" so no real model is called.
-    "USE_FAKE_MODELS": "false"
+    "USE_FAKE_MODELS": "false",
+    // Keep a public deploy inside the free 10,000 neurons a day (see src/limits.ts).
+    "DAILY_MEETING_LIMIT": "3",
+    "DAILY_NEURON_CAP": "8000",
+    "MEETING_NEURON_CAP": "2000",
+    "MEETING_MAX_ROUNDS": "10"
   },
-  "observability": { "enabled": true }
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": true },
+    "traces": { "enabled": true }
+  }
 }

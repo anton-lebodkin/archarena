@@ -1,6 +1,9 @@
 import { SELF } from "cloudflare:test";
 import type { PublicMeetingState, PublicMessage } from "../src/schemas";
 
+/** Where tests pretend the app is served from. */
+export const ORIGIN = "http://archarena.test";
+
 /**
  * A minimal browser stand-in: connects to a meeting over the same WebSocket
  * the React app uses, records every frame it receives, and makes RPC calls.
@@ -12,10 +15,10 @@ export class TestClient {
   private nextId = 1;
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
-  static async connect(meetingId: string): Promise<TestClient> {
+  static async connect(meetingId: string, opts: { origin?: string } = {}): Promise<TestClient> {
     const client = new TestClient();
-    const res = await SELF.fetch(`http://archarena.test/agents/meeting-room-agent/${meetingId}`, {
-      headers: { Upgrade: "websocket" },
+    const res = await SELF.fetch(`${ORIGIN}/agents/meeting-room-agent/${meetingId}`, {
+      headers: { Upgrade: "websocket", ...(opts.origin ? { Origin: opts.origin } : {}) },
     });
     const ws = res.webSocket;
     if (!ws) throw new Error(`WebSocket upgrade failed: ${res.status}`);
@@ -72,9 +75,12 @@ export class TestClient {
     }
   }
 
+  /** Waits for the debrief to be written. */
+  debrief(): Promise<void> {
+    return this.until((c) => c.state?.debrief !== null && c.state?.debriefPending === false, "the debrief");
+  }
+
   close() {
     this.ws.close();
   }
 }
-
-export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

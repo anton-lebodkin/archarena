@@ -1,0 +1,147 @@
+import { describe, expect, it } from "vitest";
+import { ZodError, z } from "zod";
+import {
+  documentTitle,
+  finishReveal,
+  isNearBottom,
+  meetingIdFromPath,
+  newCredits,
+  newMeetingId,
+  parseServerEvent,
+  visibleMessages,
+} from "../src/client/feed";
+import { formatWait, limitsFrom, nextUtcMidnight, utcDay } from "../src/limits";
+import { friendlyAIError, isAbort, isAllowanceExhausted, isOutputProblem, isTimeout, ModelOutputError, tryParse } from "../src/models";
+import { INITIAL_PUBLIC_STATE, type PublicMessage } from "../src/schemas";
+import { normalize, quoteAppearsIn } from "../src/text";
+
+describe("text matching across languages", () => {
+  it("keeps letters in any script, drops accents, keeps C++ and C#", () => {
+    expect(normalize("Café — Ünïcödé!")).toBe("cafe unicode");
+    expect(normalize("C++ vs C#: which?")).toBe("c++ vs c# which");
+    expect(normalize("Привет, мир")).toBe("привет мир");
+    expect(normalize("缓存击穿。")).toBe("缓存击穿");
+  });
+
+  it("matches quotes in scripts with and without spaces", () => {
+    expect(quoteAppearsIn("привет мир", "Он сказал: «Привет, мир!»")).toBe(true);
+    expect(quoteAppearsIn("缓存击穿", "我们担心缓存击穿的问题")).toBe(true);
+    expect(quoteAppearsIn("cache", "a cachet of stamps")).toBe(false);
+  });
+});
+
+describe("model error handling", () => {
+  it("retries as prompted JSON only when the output was the problem", () => {
+    expect(isOutputProblem(new ZodError([]))).toBe(true);
+    expect(isOutputProblem(new ModelOutputError("bad", { inputTokens: 1, outputTokens: 1 }))).toBe(true);
+    expect(isOutputProblem(new Error("JSON Mode couldn't be met"))).toBe(true);
+    expect(isOutputProblem(new Error("fetch failed"))).toBe(false);
+    expect(isOutputProblem(new DOMException("The operation timed out.", "TimeoutError"))).toBe(false);
+  });
+
+  it("tells a cancel from a timeout", () => {
+    const abort = new DOMException("aborted", "AbortError");
+    const timeout = new DOMException("The operation timed out.", "TimeoutError");
+    expect([isAbort(abort), isTimeout(abort)]).toEqual([true, false]);
+    expect([isAbort(timeout), isTimeout(timeout)]).toEqual([false, true]);
+  });
+
+  it("explains the errors a person can act on", () => {
+    expect(isAllowanceExhausted(new Error("AiError: 3036: you have used up your daily free allocation"))).toBe(true);
+    expect(friendlyAIError(new Error("3036"))).toMatch(/resets at 00:00 UTC/);
+    expect(friendlyAIError(new DOMException("x", "TimeoutError"))).toBe("The model took too long to answer.");
+    expect(friendlyAIError(new Error("something else"))).toBeNull();
+  });
+
+  it("parses model JSON against a schema", () => {
+    const schema = z.object({ n: z.number() });
+    expect(tryParse(schema, 'Sure! ```json\n{"n": 2}\n```')).toEqual({ ok: true, value: { n: 2 } });
+    expect(tryParse(schema, '{"n": "two"}').ok).toBe(false);
+    expect(tryParse(schema, "no json here").ok).toBe(false);
+  });
+});
+
+describe("limits", () => {
+  it("reads limits from vars, ignoring values that aren't positive numbers", () => {
+    expect(limitsFrom({ DAILY_MEETING_LIMIT: "5", MEETING_MAX_ROUNDS: "-1", DAILY_NEURON_CAP: "lots" })).toEqual({
+      meetingsPerDay: 5,
+      dailyNeuronCap: 8_000,
+      meetingNeuronCap: 2_000,
+      maxRounds: 10,
+    });
+  });
+
+  it("works in UTC days", () => {
+    const late = Date.UTC(2026, 11, 31, 23, 59);
+    expect(utcDay(late)).toBe("2026-12-31");
+    expect(nextUtcMidnight(late)).toBe(Date.UTC(2027, 0, 1));
+  });
+
+  it("formats the wait until reset", () => {
+    expect(formatWait(20_000)).toBe("under a minute");
+    expect(formatWait(35 * 60_000)).toBe("35 min");
+    expect(formatWait(2 * 3_600_000)).toBe("2 h");
+    expect(formatWait(4 * 3_600_000 + 12 * 60_000)).toBe("4 h 12 min");
+  });
+});
+
+const msg = (id: string, seq: number, speaker: PublicMessage["speaker"] = "pragmatist"): PublicMessage => ({
+  id,
+  seq,
+  speaker,
+  content: `turn ${id}`,
+  attack: null,
+  ts: 0,
+});
+
+describe("meeting view helpers", () => {
+  it("accepts only the meeting ids the server accepts", () => {
+    const id = newMeetingId();
+    expect(id).toMatch(/^[a-f0-9]{16}$/);
+    expect(meetingIdFromPath(`/m/${id}`)).toBe(id);
+    expect(meetingIdFromPath(`/m/${id}/`)).toBe(id);
+    expect(meetingIdFromPath("/m/0123456789ABCDEF")).toBeNull();
+    expect(meetingIdFromPath("/m/short")).toBeNull();
+  });
+
+  it("reads only well-formed turn events", () => {
+    const m = msg("a", 1);
+    expect(parseServerEvent(JSON.stringify({ type: "archarena:turn", message: m }))).toEqual({ type: "archarena:turn", message: m });
+    expect(parseServerEvent(JSON.stringify({ type: "cf_agent_state", state: {} }))).toBeNull();
+    expect(parseServerEvent(JSON.stringify({ type: "archarena:turn", message: { id: "a" } }))).toBeNull();
+    expect(parseServerEvent("not json")).toBeNull();
+    expect(parseServerEvent(new ArrayBuffer(4))).toBeNull();
+  });
+
+  it("reveals queued turns one at a time", () => {
+    const messages = [msg("a", 1), msg("b", 2), msg("c", 3)];
+    // "a" is typing out; "b" waits behind it and isn't shown yet.
+    expect(visibleMessages(messages, ["a", "b"]).map((m) => m.id)).toEqual(["a", "c"]);
+    expect(finishReveal(["a", "b"], "a")).toEqual(["b"]);
+    expect(finishReveal(["a", "b"], "b")).toEqual(["a"]);
+    expect(finishReveal([], "a")).toEqual([]);
+  });
+
+  it("follows new text only near the bottom", () => {
+    expect(isNearBottom({ scrollTop: 920, clientHeight: 400, scrollHeight: 1_400 })).toBe(true);
+    expect(isNearBottom({ scrollTop: 0, clientHeight: 400, scrollHeight: 1_400 })).toBe(false);
+  });
+
+  it("announces only what the judge newly credited", () => {
+    const prev = { ...INITIAL_PUBLIC_STATE, uncovered: [{ id: "bs1", concept: "Retry storms" }] };
+    const next = {
+      ...prev,
+      uncovered: [...prev.uncovered, { id: "bs2", concept: "Clock skew" }],
+      decisions: [{ id: "d1", summary: "Use Postgres first", tradeOffAcknowledged: "write limits" }],
+    };
+    expect(newCredits(prev, next).map((n) => n.text)).toEqual(["Blind spot found: Clock skew", "Decision recorded: Use Postgres first"]);
+    expect(newCredits(next, next)).toEqual([]);
+  });
+
+  it("puts the phase in the tab title", () => {
+    expect(documentTitle({ ...INITIAL_PUBLIC_STATE, phase: "awaiting_user", title: "View counter" })).toBe(
+      "● Your turn · View counter · ArchArena",
+    );
+    expect(documentTitle(INITIAL_PUBLIC_STATE)).toBe("ArchArena");
+  });
+});

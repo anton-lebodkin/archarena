@@ -1,6 +1,5 @@
 import type { z } from "zod";
-import type { CallResult, ModelClient, ModelRequest, Role } from "./models";
-import { findLeakTerms } from "./guardrail";
+import type { CallResult, ModelClient, ModelRequest, Role, UsageReport } from "./models";
 import type { Debrief, JudgeVerdict, ScenarioBlueprint, SpeakerRole, SpeakerTurn } from "./schemas";
 
 /**
@@ -50,12 +49,20 @@ export const FAKE_BLUEPRINT: ScenarioBlueprint = {
 
 export const FAKE_SECRET_MARKER = "SECRET-FLAW";
 
-/** Tests change these to shape the fakes' behaviour. */
+/** Tests change these to shape the fakes' behaviour; `resetFakes` puts them back. */
 export const FAKE_CONFIG = {
   /** How long a speaker "thinks"; long enough to click Interrupt in tests. */
   speakerDelayMs: 0,
   /** This many speaker calls produce a turn that leaks a blind spot before clean ones come back. */
   leakingSpeakerCalls: 0,
+  /** Calls for these roles fail, as a model outage would. */
+  failingRoles: [] as Role[],
+  /** How they fail: a plain error, or the TimeoutError a role's timeout raises. */
+  failure: "error" as "error" | "timeout",
+  /** What the guard answers; null means CLEAN unless the text says SNEAKY. */
+  guardReply: null as string | null,
+  /** Estimated neurons each fake call reports. */
+  neuronsPerCall: 0,
   /** Every call the fakes received, for assertions. */
   calls: [] as Array<{ role: Role; tag?: string }>,
 };
@@ -63,7 +70,12 @@ export const FAKE_CONFIG = {
 export function resetFakes(): void {
   FAKE_CONFIG.speakerDelayMs = 0;
   FAKE_CONFIG.leakingSpeakerCalls = 0;
+  FAKE_CONFIG.failingRoles = [];
+  FAKE_CONFIG.failure = "error";
+  FAKE_CONFIG.guardReply = null;
+  FAKE_CONFIG.neuronsPerCall = 0;
   FAKE_CONFIG.calls = [];
+  speakerCall = 0;
 }
 
 const PROPOSALS: Record<SpeakerRole, string[]> = {
@@ -95,17 +107,36 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 const usage = { inputTokens: 100, outputTokens: 20 };
 let speakerCall = 0;
 
-export function createFakeModelClient(): ModelClient {
+export interface FakeClientOptions {
+  /** Overrides FAKE_CONFIG.speakerDelayMs (set from FAKE_SPEAKER_DELAY_MS by `npm run dev:fake`). */
+  speakerDelayMs?: number;
+  onUsage?: (report: UsageReport) => void | Promise<void>;
+}
+
+export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient {
+  const begin = async (role: Role, tag: string | undefined) => {
+    FAKE_CONFIG.calls.push({ role, tag });
+    if (FAKE_CONFIG.failingRoles.includes(role)) {
+      if (FAKE_CONFIG.failure === "timeout") throw new DOMException("The operation timed out.", "TimeoutError");
+      throw new Error(`fake: ${role} is down`);
+    }
+  };
+  const finish = async <T>(role: Role, value: T): Promise<CallResult<T>> => {
+    const neurons = FAKE_CONFIG.neuronsPerCall;
+    await opts.onUsage?.({ role, model: "fake", ...usage, neurons });
+    return { value, model: "fake", usage, neurons };
+  };
+
   return {
     async structured<T>(role: Role, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }): Promise<CallResult<T>> {
-      FAKE_CONFIG.calls.push({ role, tag: req.tag });
+      await begin(role, req.tag);
       let value: unknown;
       switch (role) {
         case "scenario":
           value = structuredClone(FAKE_BLUEPRINT);
           break;
         case "speaker": {
-          await delay(FAKE_CONFIG.speakerDelayMs, req.abortSignal);
+          await delay(opts.speakerDelayMs ?? FAKE_CONFIG.speakerDelayMs, req.abortSignal);
           const speaker = (req.tag ?? "pragmatist") as SpeakerRole;
           const options = PROPOSALS[speaker];
           const leaking = FAKE_CONFIG.leakingSpeakerCalls > 0;
@@ -122,11 +153,17 @@ export function createFakeModelClient(): ModelClient {
           break;
         }
         case "judge": {
+          // A plain substring match, deliberately not the guardrail's matcher, so tests of the
+          // judge path don't depend on the code they check.
           const userText = req.tag ?? "";
+          const lower = userText.toLowerCase();
           const verdict: JudgeVerdict = { uncovered: [], decisions: [] };
           for (const spot of FAKE_BLUEPRINT.targetBlindSpots) {
-            const term = spot.leakTerms.find((t) => findLeakTerms(userText, [{ id: spot.id, concept: "", leakTerms: [t] }]).length > 0);
-            if (term) verdict.uncovered.push({ blindSpotId: spot.id, evidenceQuote: term });
+            const term = spot.leakTerms.find((t) => lower.includes(t.toLowerCase()));
+            if (term) {
+              const at = lower.indexOf(term.toLowerCase());
+              verdict.uncovered.push({ blindSpotId: spot.id, evidenceQuote: userText.slice(at, at + term.length) });
+            }
           }
           const accept = userText.match(/I'd accept ([^.!?]+)/i);
           if (accept) {
@@ -150,13 +187,13 @@ export function createFakeModelClient(): ModelClient {
         default:
           throw new Error(`fake: no structured output for ${role}`);
       }
-      return { value: schema.parse(value), model: "fake", usage };
+      return finish(role, schema.parse(value));
     },
 
     async text(role: Role, req: ModelRequest): Promise<CallResult<string>> {
-      FAKE_CONFIG.calls.push({ role, tag: req.tag });
+      await begin(role, req.tag);
       if (role !== "guard") throw new Error(`fake: no text output for ${role}`);
-      return { value: /SNEAKY/.test(req.prompt) ? "LEAK: bs2" : "CLEAN", model: "fake", usage };
+      return finish(role, FAKE_CONFIG.guardReply ?? (/SNEAKY/.test(req.prompt) ? "LEAK: bs2" : "CLEAN"));
     },
   };
 }
