@@ -63,3 +63,46 @@ export function extractJsonObject(text: string): unknown {
   }
   throw new Error("Unterminated JSON object in model output");
 }
+
+/** Short and common words that say nothing about what a sentence proposes. */
+const FILLER = new Set(
+  "about after again also because been before being both could does doing done each even every from have here into just keep let lets like make many more most much need only other over really should some such than that their them then there these they thing think this those through want well were what when where which while will with would your".split(
+    " ",
+  ),
+);
+
+function contentWords(text: string): Set<string> {
+  return new Set(
+    normalize(text)
+      .split(" ")
+      .filter((w) => w.length >= 4 && !FILLER.has(w)),
+  );
+}
+
+/**
+ * How much of the shorter text's vocabulary the other one repeats, from 0 to 1
+ * (the overlap coefficient over content words). Catches a speaker restating an
+ * earlier proposal in slightly different words.
+ */
+export function overlap(a: string, b: string): number {
+  const x = contentWords(a);
+  const y = contentWords(b);
+  const smaller = Math.min(x.size, y.size);
+  if (smaller < 3) return 0;
+  let shared = 0;
+  for (const w of x) if (y.has(w)) shared++;
+  return shared / smaller;
+}
+
+/** At this overlap a proposal counts as a repeat of an earlier one. */
+export const REPEAT_THRESHOLD = 0.6;
+
+/** Drop every sentence that `isBad` flags. Used to scrub write-ups of anything still hidden. */
+export function dropSentences(text: string, isBad: (sentence: string) => boolean): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return clean;
+  return clean
+    .split(/(?<=[.!?])\s+(?=[A-Z0-9"'(\[])/)
+    .filter((s) => !isBad(s))
+    .join(" ");
+}

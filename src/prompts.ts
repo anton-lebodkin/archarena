@@ -22,10 +22,17 @@ export interface TranscriptLine {
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
+/**
+ * Names used inside prompts. Your lines are "Trainee", not "You": every speaker
+ * prompt starts "You are The Pragmatist", so a transcript line labelled "You"
+ * reads to the model as its own.
+ */
+export const PROMPT_LABELS: Record<Speaker, string> = { ...SPEAKER_LABELS, user: "Trainee" };
+
 export function formatTranscript(lines: TranscriptLine[], maxChars = 400): string {
   if (lines.length === 0) return "(nothing said yet)";
   return lines
-    .map((l) => `${SPEAKER_LABELS[l.speaker]}: ${clip(l.attack ? `${l.content} ${l.attack}` : l.content, maxChars)}`)
+    .map((l) => `${PROMPT_LABELS[l.speaker]}: ${clip(l.attack ? `${l.content} ${l.attack}` : l.content, maxChars)}`)
     .join("\n");
 }
 
@@ -86,14 +93,17 @@ Persona biases:
 
 const PERSONAS: Record<SpeakerRole, string> = {
   pragmatist:
-    "You are The Pragmatist, a product-minded engineer. You push for the simplest thing that ships this sprint: a monolith, basic SQL, synchronous REST. You distrust anything that adds moving parts.",
+    "You are The Pragmatist, a product-minded engineer. You push for the simplest thing that ships this sprint: a monolith, basic SQL, synchronous REST. You distrust anything that adds moving parts, but you accept one when someone shows you the numbers.",
   overengineer:
-    "You are The Over-Engineer. You push for distributed systems from day one: Kafka, microservices, multi-region caching. You think the others are building something that will fall over at 10x scale.",
+    "You are The Over-Engineer. You push for distributed systems from day one: Kafka, microservices, multi-region caching. You think the others are building something that will fall over at 10x scale, though you scale an idea back when someone shows it costs more than it saves.",
   sre:
-    "You are The Paranoid SRE. You care about outages, security and abuse, and you are quick to block a proposal until it is observable and protected. You rarely offer a compromise yourself.",
+    "You are The Paranoid SRE. You care about outages, security and abuse, and you are quick to block a proposal until it is observable and protected. You sign off once someone says how it fails and how the team would notice.",
 };
 
-const SPEAKER_SHAPE = `{ "coreProposal": "string", "attackOnOpponent": "string", "intentionalFlaw": "string" }`;
+const SPEAKER_SHAPE = `{ "reaction": "string", "proposal": "string", "intentionalFlaw": "string" }`;
+
+/** Why a speaker's draft was sent back. */
+export type SpeakerRetry = null | { kind: "leak" } | { kind: "repeat"; earlier: string };
 
 export function speakerPrompt(args: {
   role: SpeakerRole;
@@ -102,7 +112,13 @@ export function speakerPrompt(args: {
   card: PersonaCard;
   transcript: TranscriptLine[];
   decisions: Decision[];
-  regenerate: boolean;
+  /** The point this speaker has to answer: your message in a round you started, else the previous speaker's line. */
+  pointToAnswer: { speaker: Speaker; text: string } | null;
+  /** This speaker's own earlier lines, so it moves on instead of repeating them. */
+  ownEarlier: string[];
+  /** Blind spots you've already found: no longer secret, so the team can discuss them. */
+  acceptedConcerns: string[];
+  retry: SpeakerRetry;
 }) {
   const { role, title, publicBrief, card } = args;
   const system = `${PERSONAS[role]}
@@ -110,26 +126,130 @@ export function speakerPrompt(args: {
 You are in an architecture review meeting about: ${title}.
 Brief: ${publicBrief}
 Your stance: ${card.stance}
-Argue only about: ${card.focusAreas.join("; ")}.
+Your usual concerns: ${card.focusAreas.join("; ")}.
 
-Rules:
-- coreProposal: at most 2 sentences proposing one concrete next step for the design.
-- attackOnOpponent: at most 1 sentence criticising the previous speaker's point. Use an empty string if the previous line is from the Moderator.
-- intentionalFlaw: privately name one edge case you are choosing to ignore right now. Never mention it in coreProposal or attackOnOpponent.
-- If the trainee ("You") just spoke, answer their point directly from your bias. Don't concede easily, but you may accept a good compromise.
-- Plain sentences only: no markdown, lists or greetings.`;
+This is a live conversation, not a speech. Your turn has three parts:
+- reaction: 1 or 2 sentences that answer the point you are given. Show you heard it: restate its specific claim in your own words, then agree, concede part of it, or push back with a concrete reason (a number from the brief, a cost, an effort estimate, or a failure you expect). Speak to the trainee as "you". Leave it empty only when you are opening the meeting.
+- proposal: 1 sentence on what you now want the team to do next. It must move the discussion forward: adapt your earlier idea to what was just said, answer an open question, or put a new trade-off on the table. Never restate something you already proposed.
+- intentionalFlaw: privately, one edge case you are choosing to ignore right now. Never mention it in reaction or proposal.
 
-  const redo = args.regenerate
-    ? `\n\nYour previous draft wandered outside your focus areas. Stay strictly on: ${card.focusAreas.join("; ")}. Propose something different.`
-    : "";
+Stay in character: your bias shapes what you notice and what you would trade away. When the trainee makes a good point, say so and adjust; good engineers change their minds for a reason. Plain sentences only: no markdown, lists, greetings or speaker names.`;
+
+  const point = args.pointToAnswer
+    ? `The point you must answer, from ${PROMPT_LABELS[args.pointToAnswer.speaker]}:\n"""${clip(args.pointToAnswer.text, 900)}"""`
+    : "You are opening the meeting: leave reaction empty and make your first proposal.";
+  const earlier =
+    args.ownEarlier.length > 0 ? args.ownEarlier.map((l) => `- ${clip(l, 300)}`).join("\n") : "(you haven't spoken yet)";
+  const retry =
+    args.retry?.kind === "leak"
+      ? "\n\nYour previous draft went into a topic that is off-limits in this exercise. Answer the same point from a different angle."
+      : args.retry?.kind === "repeat"
+        ? `\n\nYour previous draft repeated what you already said ("${clip(args.retry.earlier, 200)}"). Say something new: concede, refine your idea, or answer with a different argument.`
+        : "";
+
   const prompt = `Meeting so far:
 ${formatTranscript(args.transcript)}
 
 Decisions agreed so far:
 ${formatDecisions(args.decisions)}
 
-It's your turn, ${SPEAKER_LABELS[role]}.${redo}`;
+Concerns the trainee raised that the team accepts as real: ${args.acceptedConcerns.length > 0 ? args.acceptedConcerns.join("; ") : "none yet"}
+
+Your earlier lines in this meeting (don't repeat them):
+${earlier}
+
+${point}
+
+It's your turn, ${SPEAKER_LABELS[role]}.${retry}`;
   return { system, prompt, shapeHint: SPEAKER_SHAPE };
+}
+
+// ---------------------------------------------------------------------------
+// Hints
+// ---------------------------------------------------------------------------
+
+const HINT_SHAPE = `{ "hint": "string" }`;
+
+export function hintPrompt(args: {
+  title: string;
+  publicBrief: string;
+  target: BlindSpot;
+  level: 1 | 2;
+  earlierHints: string[];
+  transcript: TranscriptLine[];
+  retryBecause?: string;
+}) {
+  const banned = [args.target.concept, ...args.target.leakTerms].map((t) => `"${t}"`).join(", ");
+  const system = `You moderate an architecture review training session and act like a good interviewer. The trainee is looking for a hidden weakness in the design. Give them ONE hint that moves them toward it without giving it away.
+
+Level 1, a gentle nudge: point at the part of the system and the situation to think about (a kind of event, load pattern or timing), as a question. Don't say what goes wrong.
+Level 2, a pointed question: walk through a concrete situation in this system, step by step, and ask what happens at the end. Still don't name the problem.
+
+Rules:
+- Never use any of these words or phrases: ${banned}.
+- Build on what the trainee has already said when you can ("You mentioned ...").
+- Don't repeat an earlier hint; go one step further than it.
+- 1 or 2 sentences, plain words, speaking to the trainee as "you".`;
+  const prompt = `System under review: ${args.title}
+Brief: ${args.publicBrief}
+
+The hidden weakness (secret, never name it): ${args.target.concept}. ${args.target.description}
+
+Hint level: ${args.level}
+Earlier hints for it: ${args.earlierHints.length > 0 ? args.earlierHints.map((h) => `"${h}"`).join(" ") : "none"}
+
+Recent meeting:
+${formatTranscript(args.transcript, 300)}${args.retryBecause ? `\n\nYour previous hint was rejected: ${args.retryBecause}. Write a different one.` : ""}`;
+  return { system, prompt, shapeHint: HINT_SHAPE };
+}
+
+/** Used when the hint model fails or keeps giving the answer away. They fit any system. */
+export const FALLBACK_HINTS: Record<1 | 2, string> = {
+  1: "Pick the busiest path in this design and ask what happens at its worst moment: a burst of traffic, a slow or failed component, or two requests arriving at once.",
+  2: "Walk one request through the design end to end and stop at every step: what if this step runs twice, runs late, or never finishes?",
+};
+
+// ---------------------------------------------------------------------------
+// Blind spot write-up
+// ---------------------------------------------------------------------------
+
+const NOTE_SHAPE = `{
+  "whatYouSpotted": "string",
+  "theProblem": "string",
+  "example": "string",
+  "approaches": [{ "name": "string", "howItWorks": "string", "tradeOff": "string" }],
+  "inThisSystem": "string"
+}`;
+
+export function notePrompt(args: {
+  title: string;
+  publicBrief: string;
+  spot: BlindSpot;
+  /** What you wrote when the judge credited it. */
+  traineeWords: string;
+  /** Blind spots still hidden: the write-up must not wander into them. */
+  stillHidden: BlindSpot[];
+}) {
+  const avoid =
+    args.stillHidden.length > 0
+      ? `\nStay on this one problem. Don't discuss these other topics; the trainee hasn't found them yet: ${args.stillHidden.map((s) => s.concept).join("; ")}.`
+      : "";
+  const system = `You write the sidebar a good systems book prints when the reader meets an important idea, in the spirit of "Designing Data-Intensive Applications": calm, precise and plain, building from first principles. Define every technical term the first time you use it. Prefer one concrete example to abstractions. No hype, no filler, no markdown.
+
+A trainee in an architecture review has just spotted a real weakness in a design. Write it up:
+- whatYouSpotted: 1 or 2 sentences that connect the trainee's own words to the problem. Credit what they saw; add the part they didn't say if it matters.
+- theProblem: one paragraph of 4 to 6 sentences: what the problem is, the mechanism that causes it, and why it is easy to miss.
+- example: a short numbered timeline in THIS system ("1. ... 2. ... 3. ..."), with concrete actors and numbers from the brief, ending with the damage a user or the business would see.
+- approaches: 2 or 3 standard ways to handle it. For each: name; howItWorks in 1 or 2 sentences; tradeOff in 1 sentence saying what it costs.
+- inThisSystem: 1 or 2 sentences recommending where this team should start, given the brief's numbers, team size and budget.${avoid}`;
+  const prompt = `System: ${args.title}
+Brief: ${args.publicBrief}
+
+The weakness: ${args.spot.concept}. ${args.spot.description}
+
+What the trainee said:
+"""${clip(args.traineeWords, 1200)}"""`;
+  return { system, prompt, shapeHint: NOTE_SHAPE };
 }
 
 // ---------------------------------------------------------------------------
@@ -208,23 +328,31 @@ const DEBRIEF_SHAPE = `{
 export function debriefPrompt(args: {
   blueprint: ScenarioBlueprint;
   uncoveredIds: string[];
+  /** Hints used per blind spot. */
+  hints: Record<string, number>;
   decisions: Decision[];
   transcript: TranscriptLine[];
 }) {
   const uncovered = new Set(args.uncoveredIds);
+  const status = (id: string) => {
+    const n = args.hints[id] ?? 0;
+    const help = n > 0 ? ` after ${n} hint${n === 1 ? "" : "s"}` : "";
+    return uncovered.has(id) ? `uncovered by trainee${help}` : `MISSED${help ? `, even${help}` : ""}`;
+  };
   const system = `You are a staff engineer giving a debrief after an architecture review training session. Be specific, quote the trainee where useful, and be honest but encouraging.
 
 Score each from 1 to 5:
 - criticalThinking: did they find real flaws and ask probing questions?
 - tradeOffReasoning: did they weigh costs and alternatives?
 - communicationClarity: were they concise and specific?
+Each comment is 1 or 2 sentences, under 45 words; quote the trainee briefly where it helps.
 For every blind spot the trainee did NOT uncover, explain in 2 sentences why it matters for this system (missedExplanations).
 strongestMoment: one sentence. nextTimeTry: up to 3 short tips.`;
   const prompt = `System: ${args.blueprint.title}
 Brief: ${args.blueprint.publicBrief}
 
 Blind spots:
-${args.blueprint.targetBlindSpots.map((s) => `- ${s.id}: ${s.concept} (${uncovered.has(s.id) ? "uncovered by trainee" : "MISSED"}). ${s.description}`).join("\n")}
+${args.blueprint.targetBlindSpots.map((s) => `- ${s.id}: ${s.concept} (${status(s.id)}). ${s.description}`).join("\n")}
 
 Decisions recorded:
 ${formatDecisions(args.decisions)}

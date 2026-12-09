@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { SPEAKER_LABELS, type PublicMessage, type Speaker, type SpeakerRole } from "../../schemas";
+import { SPEAKER_LABELS, type PublicMessage, type Speaker, type SpeakerRole, type UncoveredSpot } from "../../schemas";
 import { isNearBottom, visibleMessages } from "../feed";
+import { NoteCard } from "./NoteCard";
 
 const INITIALS: Record<Speaker, string> = {
   pragmatist: "P",
@@ -64,13 +65,61 @@ function Bubble({ message, animate, onDone }: { message: PublicMessage; animate:
     ? [shown.slice(0, message.content.length), shown.slice(message.content.length + 1)]
     : [shown, ""];
 
+  const hint = message.kind === "hint";
+  const replyTo = message.replyTo && message.replyTo !== "moderator" ? message.replyTo : null;
   return (
-    <article className={`bubble b-${message.speaker}`} aria-busy={animate && shown.length < full.length}>
-      <Avatar speaker={message.speaker} />
+    <article className={`bubble b-${message.speaker}${hint ? " b-hint" : ""}`} aria-busy={animate && shown.length < full.length}>
+      {hint ? (
+        <span className="avatar av-hint" aria-hidden>
+          💡
+        </span>
+      ) : (
+        <Avatar speaker={message.speaker} />
+      )}
       <div className="bubble-body">
-        <div className="bubble-name">{SPEAKER_LABELS[message.speaker]}</div>
+        <div className="bubble-name">
+          {hint ? "Hint" : SPEAKER_LABELS[message.speaker]}
+          {replyTo && (
+            <span className="reply-to">
+              {" "}
+              ↩ to {replyTo === "user" ? "you" : SPEAKER_LABELS[replyTo]}
+            </span>
+          )}
+        </div>
         <p className="bubble-text">{content}</p>
         {attack && <p className="bubble-attack">↳ {attack}</p>}
+      </div>
+    </article>
+  );
+}
+
+/** A write-up appears whole; it still takes its turn in the reveal queue so the order stays right. */
+function Note({ message, animate, onDone, hints }: { message: PublicMessage; animate: boolean; onDone: () => void; hints: number }) {
+  const done = useEffectEvent(onDone);
+  useEffect(() => {
+    if (animate) done();
+  }, [animate]);
+  return message.note ? <NoteCard note={message.note} hints={hints} /> : null;
+}
+
+/** "Someone is working on it" bubble: a speaker thinking, or the moderator writing a hint. */
+function Thinking({ who, label }: { who: SpeakerRole | "hint"; label: string }) {
+  return (
+    <article className={`bubble ${who === "hint" ? "b-moderator b-hint" : `b-${who}`} thinking`} aria-busy="true">
+      {who === "hint" ? (
+        <span className="avatar av-hint" aria-hidden>
+          💡
+        </span>
+      ) : (
+        <Avatar speaker={who} />
+      )}
+      <div className="bubble-body">
+        <div className="bubble-name">{who === "hint" ? "Hint" : SPEAKER_LABELS[who]}</div>
+        <p className="bubble-text dots" aria-label={label}>
+          <span />
+          <span />
+          <span />
+        </p>
       </div>
     </article>
   );
@@ -86,11 +135,17 @@ export function DebateFeed({
   messages,
   revealQueue,
   speakingNow,
+  hinting,
+  notesPending,
+  uncovered,
   onRevealDone,
 }: {
   messages: PublicMessage[];
   revealQueue: string[];
   speakingNow: SpeakerRole | null;
+  hinting: boolean;
+  notesPending: number;
+  uncovered: UncoveredSpot[];
   onRevealDone: (id: string) => void;
 }) {
   const scroller = useRef<HTMLElement>(null);
@@ -144,21 +199,27 @@ export function DebateFeed({
         }}
       >
         <div className="feed-list" ref={content}>
-          {shown.map((m) => (
-            <Bubble key={m.id} message={m} animate={m.id === head} onDone={() => onRevealDone(m.id)} />
-          ))}
+          {shown.map((m) =>
+            m.kind === "note" ? (
+              <Note
+                key={m.id}
+                message={m}
+                animate={m.id === head}
+                onDone={() => onRevealDone(m.id)}
+                hints={uncovered.find((u) => u.id === m.note?.spotId)?.hints ?? 0}
+              />
+            ) : (
+              <Bubble key={m.id} message={m} animate={m.id === head} onDone={() => onRevealDone(m.id)} />
+            ),
+          )}
+          {notesPending > 0 && revealQueue.length === 0 && (
+            <p className="note-pending" role="status">
+              Writing up what you found…
+            </p>
+          )}
+          {hinting && revealQueue.length === 0 && <Thinking who="hint" label="The moderator is thinking of a hint" />}
           {speakingNow && revealQueue.length === 0 && (
-            <article className={`bubble b-${speakingNow} thinking`} aria-busy="true">
-              <Avatar speaker={speakingNow} />
-              <div className="bubble-body">
-                <div className="bubble-name">{SPEAKER_LABELS[speakingNow]}</div>
-                <p className="bubble-text dots" aria-label={`${SPEAKER_LABELS[speakingNow]} is thinking`}>
-                  <span />
-                  <span />
-                  <span />
-                </p>
-              </div>
-            </article>
+            <Thinking who={speakingNow} label={`${SPEAKER_LABELS[speakingNow]} is thinking`} />
           )}
         </div>
       </section>

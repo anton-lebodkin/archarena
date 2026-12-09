@@ -4,7 +4,7 @@ import { DebateFeed } from "./components/DebateFeed";
 import { DebriefPanel } from "./components/DebriefPanel";
 import { DecisionBoard } from "./components/DecisionBoard";
 import { Setup } from "./components/Setup";
-import { documentTitle, meetingIdFromPath, newMeetingId } from "./feed";
+import { documentTitle, hintStatus, meetingIdFromPath, newMeetingId } from "./feed";
 import { useMeeting, useQuota } from "./useMeeting";
 
 export function App() {
@@ -112,10 +112,15 @@ function Meeting({ meetingId, onNewMeeting }: { meetingId: string; onNewMeeting:
                   messages={messages}
                   revealQueue={revealQueue}
                   speakingNow={state.speakingNow}
+                  hinting={state.hinting}
+                  notesPending={state.notesPending}
+                  uncovered={state.uncovered}
                   onRevealDone={actions.revealDone}
                 />
                 <Composer
                   phase={state.phase}
+                  hint={{ ...hintStatus(state), pending: state.hinting }}
+                  onHint={actions.hint}
                   onSend={actions.send}
                   onInterrupt={actions.interrupt}
                   onContinue={actions.continueDebate}
