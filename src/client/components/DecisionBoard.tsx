@@ -1,6 +1,15 @@
 import { useState } from "react";
 import { TURNS_PER_ROUND } from "../../moderator";
 import type { PublicMeetingState } from "../../schemas";
+import { noteAnchor } from "./NoteCard";
+
+/** Scroll a found blind spot's write-up into view, if it's on the page. */
+function showNote(spotId: string) {
+  const el = document.getElementById(noteAnchor(spotId));
+  if (!el) return;
+  if (el instanceof HTMLDetailsElement) el.open = true;
+  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+}
 
 /**
  * The brief, what you've found, what was agreed, and how much meeting is left.
@@ -34,8 +43,11 @@ export function DecisionBoard({ state }: { state: PublicMeetingState }) {
         </h2>
         <ul className="spots">
           {state.uncovered.map((s) => (
-            <li key={s.id} className="spot found">
-              ✓ {s.concept}
+            <li key={s.id}>
+              <button className="spot found" onClick={() => showNote(s.id)} title="Read the write-up">
+                <span>✓ {s.concept}</span>
+                {(s.hints ?? 0) > 0 && <span className="spot-hints">{s.hints} hint{s.hints === 1 ? "" : "s"}</span>}
+              </button>
             </li>
           ))}
           {state.debrief
@@ -53,6 +65,15 @@ export function DecisionBoard({ state }: { state: PublicMeetingState }) {
               ))}
         </ul>
         {state.judging && <p className="muted small">The judge is reviewing your last point…</p>}
+        {state.notesPending > 0 && <p className="muted small">Writing up what you found…</p>}
+        {state.uncovered.length > 0 && state.notesPending === 0 && (
+          <p className="muted small">Select a found blind spot to read its write-up.</p>
+        )}
+        {state.phase !== "debrief" && (
+          <p className="muted small">
+            Hints: {state.hintsUsed} of {state.maxHints} used. Each one lowers what that blind spot is worth.
+          </p>
+        )}
       </section>
 
       <section className="card">

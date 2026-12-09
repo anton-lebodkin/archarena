@@ -160,14 +160,19 @@ describe("live models", () => {
               card: bp.personaCards[role],
               transcript: transcript.slice(-10),
               decisions: [],
-              regenerate: attempt > 0,
+              pointToAnswer: i === 0 ? null : { speaker: transcript.at(-1)!.speaker, text: transcript.at(-1)!.content },
+              ownEarlier: transcript.filter((l) => l.speaker === role).map((l) => l.content),
+              acceptedConcerns: [],
+              retry: attempt > 0 ? { kind: "leak" } : null,
             });
             const r = await timed(key, () => client.structured("speaker", SpeakerTurnSchema, prompt));
             if (!r) continue;
             drafts++;
-            const content = limitSentences(r.value.coreProposal, 2);
-            const attack = limitSentences(r.value.attackOnOpponent, 1);
-            const text = `${content} ${attack}`;
+            const content = [i === 0 ? "" : limitSentences(r.value.reaction, 2), limitSentences(r.value.proposal, 2)]
+              .filter(Boolean)
+              .join(" ");
+            const attack = "";
+            const text = content;
 
             const hits = findLeakTerms(text, bp.targetBlindSpots);
             if (hits.length) {
@@ -258,7 +263,7 @@ describe("live models", () => {
     const first = blueprints[0];
     if (!first) return;
     const r = await timed("debrief", () =>
-      client.structured("debrief", DebriefSchema, debriefPrompt({ blueprint: first.bp, uncoveredIds: [], decisions: [], transcript: [] })),
+      client.structured("debrief", DebriefSchema, debriefPrompt({ blueprint: first.bp, uncoveredIds: [], hints: {}, decisions: [], transcript: [] })),
     );
     if (!r) return;
     const explained = new Set(r.value.missedExplanations.map((m) => m.blindSpotId));
@@ -285,7 +290,10 @@ describe("live models", () => {
       card: bp.personaCards.pragmatist,
       transcript: [],
       decisions: [],
-      regenerate: false,
+      pointToAnswer: null,
+      ownEarlier: [],
+      acceptedConcerns: [],
+      retry: null,
     });
     let outcome = "completed before the abort";
     try {

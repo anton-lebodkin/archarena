@@ -1,6 +1,6 @@
 import type { z } from "zod";
 import type { CallResult, ModelClient, ModelRequest, Role, UsageReport } from "./models";
-import type { Debrief, JudgeVerdict, ScenarioBlueprint, SpeakerRole, SpeakerTurn } from "./schemas";
+import type { BlindSpotNote, Debrief, JudgeVerdict, ScenarioBlueprint, SpeakerRole, SpeakerTurn } from "./schemas";
 
 /**
  * Scripted stand-ins for the models, used by tests (USE_FAKE_MODELS=true) so
@@ -63,8 +63,14 @@ export const FAKE_CONFIG = {
   guardReply: null as string | null,
   /** Estimated neurons each fake call reports. */
   neuronsPerCall: 0,
-  /** Every call the fakes received, for assertions. */
-  calls: [] as Array<{ role: Role; tag?: string }>,
+  /** Proposals the next speaker calls return, in order, before the scripted ones resume. */
+  speakerLines: [] as string[],
+  /** How long the judge "thinks". */
+  judgeDelayMs: 0,
+  /** Hints the next hint calls return, in order; then a clean scripted hint. */
+  hintReplies: [] as string[],
+  /** Every call the fakes received, with its prompt, for assertions. */
+  calls: [] as Array<{ role: Role; tag?: string; prompt: string }>,
 };
 
 export function resetFakes(): void {
@@ -74,6 +80,9 @@ export function resetFakes(): void {
   FAKE_CONFIG.failure = "error";
   FAKE_CONFIG.guardReply = null;
   FAKE_CONFIG.neuronsPerCall = 0;
+  FAKE_CONFIG.speakerLines = [];
+  FAKE_CONFIG.judgeDelayMs = 0;
+  FAKE_CONFIG.hintReplies = [];
   FAKE_CONFIG.calls = [];
   speakerCall = 0;
 }
@@ -114,8 +123,8 @@ export interface FakeClientOptions {
 }
 
 export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient {
-  const begin = async (role: Role, tag: string | undefined) => {
-    FAKE_CONFIG.calls.push({ role, tag });
+  const begin = async (role: Role, req: ModelRequest) => {
+    FAKE_CONFIG.calls.push({ role, tag: req.tag, prompt: req.prompt });
     if (FAKE_CONFIG.failingRoles.includes(role)) {
       if (FAKE_CONFIG.failure === "timeout") throw new DOMException("The operation timed out.", "TimeoutError");
       throw new Error(`fake: ${role} is down`);
@@ -129,7 +138,7 @@ export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient
 
   return {
     async structured<T>(role: Role, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }): Promise<CallResult<T>> {
-      await begin(role, req.tag);
+      await begin(role, req);
       let value: unknown;
       switch (role) {
         case "scenario":
@@ -141,11 +150,12 @@ export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient
           const options = PROPOSALS[speaker];
           const leaking = FAKE_CONFIG.leakingSpeakerCalls > 0;
           if (leaking) FAKE_CONFIG.leakingSpeakerCalls--;
+          const scripted = FAKE_CONFIG.speakerLines.shift();
           const turn: SpeakerTurn = {
-            coreProposal: leaking
+            reaction: /You are opening the meeting/.test(req.prompt) ? "" : "I hear the point, but it adds work we can't staff.",
+            proposal: leaking
               ? "Shard by video id, but a hot partition from one viral video could melt a node."
-              : (options[speakerCall++ % options.length] ?? options[0]!),
-            attackOnOpponent: "That plan ignores what the last speaker said about cost.",
+              : (scripted ?? options[speakerCall++ % options.length] ?? options[0]!),
             // Deliberately names a blind spot: it must never reach the browser.
             intentionalFlaw: `${FAKE_SECRET_MARKER}(${speaker}): ignoring hot partition skew and failover data loss.`,
           };
@@ -153,6 +163,7 @@ export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient
           break;
         }
         case "judge": {
+          await delay(FAKE_CONFIG.judgeDelayMs);
           // A plain substring match, deliberately not the guardrail's matcher, so tests of the
           // judge path don't depend on the code they check.
           const userText = req.tag ?? "";
@@ -184,6 +195,24 @@ export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient
           value = d;
           break;
         }
+        case "hint":
+          value = { hint: FAKE_CONFIG.hintReplies.shift() ?? "What does a phone do when it hears nothing back from the server after a few seconds?" };
+          break;
+        case "note": {
+          const note: BlindSpotNote = {
+            whatYouSpotted: "You noticed that a retried request can be counted again.",
+            theProblem: "A client that times out cannot tell a lost request from a lost reply, so it sends again. Unless the server can recognise the repeat, it applies it twice.",
+            example: "1. A phone sends a view ping. 2. The reply is lost. 3. The phone retries and the count goes up twice.",
+            approaches: [
+              { name: "Request ids", howItWorks: "Each ping carries an id the server remembers for a while.", tradeOff: "The server has to store recent ids." },
+              // Names another blind spot on purpose: the agent must scrub it before publishing.
+              { name: "Sharded counters", howItWorks: "Spread counts over many keys to avoid a hot partition.", tradeOff: "Reads must sum every shard." },
+            ],
+            inThisSystem: "Start with request ids kept for a few minutes. A hot partition is a separate concern.",
+          };
+          value = note;
+          break;
+        }
         default:
           throw new Error(`fake: no structured output for ${role}`);
       }
@@ -191,7 +220,7 @@ export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient
     },
 
     async text(role: Role, req: ModelRequest): Promise<CallResult<string>> {
-      await begin(role, req.tag);
+      await begin(role, req);
       if (role !== "guard") throw new Error(`fake: no text output for ${role}`);
       return finish(role, FAKE_CONFIG.guardReply ?? (/SNEAKY/.test(req.prompt) ? "LEAK: bs2" : "CLEAN"));
     },
