@@ -1,0 +1,39 @@
+{
+  "name": "archarena",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "vite dev",
+    "dev:fake": "ARCHARENA_FAKE=1 vite dev",
+    "build": "vite build",
+    "preview": "vite preview",
+    "deploy": "vite build && wrangler deploy",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "types": "wrangler types",
+    "test": "vitest run",
+    "eval:live": "vitest run --config vitest.eval.config.ts eval/live.eval.ts",
+    "eval:judge": "vitest run --config vitest.eval.config.ts eval/judge.eval.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/provider": "4.0.40",
+    "@modelcontextprotocol/client": "2.4.0",
+    "agents": "0.35.1",
+    "ai": "7.1.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@babel/core": "8.1.5",
+    "@cloudflare/vite-plugin": "1.72.1",
+    "@cloudflare/vitest-plugin": "1.11.0",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.2",
+    "vitest": "4.1.12",
+    "wrangler": "4.172.0"
+  }
+}
