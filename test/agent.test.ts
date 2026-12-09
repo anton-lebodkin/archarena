@@ -1,8 +1,9 @@
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { FAKE_BLUEPRINT, FAKE_CONFIG, FAKE_SECRET_MARKER, resetFakes } from "../src/fakes";
 import type { MeetingRoomAgent } from "../src/agent";
-import { sleep, TestClient } from "./client";
+import { FAKE_BLUEPRINT, FAKE_CONFIG, FAKE_SECRET_MARKER, resetFakes } from "../src/fakes";
+import { TestClient } from "./client";
+import { meetingStub, newMeetingId, openMeeting, resetBudget, sleep, TOPIC } from "./helpers";
 
 const [bs1, bs2, bs3] = FAKE_BLUEPRINT.targetBlindSpots as [
   (typeof FAKE_BLUEPRINT.targetBlindSpots)[number],
@@ -32,17 +33,10 @@ function leakedSecrets(frames: string[]): string[] {
   return SECRETS.filter((s) => all.includes(s.toLowerCase()));
 }
 
-let meetingCounter = 0;
-const newMeetingId = () => `test-meeting-${Date.now()}-${meetingCounter++}`;
-
-async function openMeeting() {
-  const client = await TestClient.connect(newMeetingId());
-  await client.call("startMeeting", "Real-time video view counter");
-  await client.until((c) => c.state?.phase === "awaiting_user", "the opening exchange");
-  return client;
-}
-
-beforeEach(() => resetFakes());
+beforeEach(async () => {
+  resetFakes();
+  await resetBudget();
+});
 
 describe("MeetingRoomAgent", () => {
   it("runs the opening exchange, then pauses for you", async () => {
@@ -83,7 +77,7 @@ describe("MeetingRoomAgent", () => {
 
     // The debrief reveals everything.
     await client.call("endMeeting");
-    await client.until((c) => c.state?.debrief !== null && c.state?.debriefPending === false, "the debrief");
+    await client.debrief();
     const debrief = client.state!.debrief!;
     expect(debrief.blindSpots.map((b) => [b.id, b.uncoveredByUser])).toEqual([
       ["bs1", true],
@@ -118,11 +112,11 @@ describe("MeetingRoomAgent", () => {
   it("Interrupt discards the turn being generated", async () => {
     FAKE_CONFIG.speakerDelayMs = 1500;
     const client = await TestClient.connect(newMeetingId());
-    await client.call("startMeeting", "Real-time video view counter");
+    await client.call("startMeeting", TOPIC);
     await client.until((c) => c.state?.speakingNow === "pragmatist", "the Pragmatist to start thinking");
 
     expect(await client.call("interrupt")).toEqual({ ok: true });
-    await sleep(2000);
+    await sleep(2000); // longer than the fake speaker's delay: a late turn would have arrived by now
     expect(client.turns().some((t) => t.speaker === "pragmatist")).toBe(false);
     expect(client.state).toMatchObject({ phase: "awaiting_user", speakingNow: null });
 
@@ -139,23 +133,21 @@ describe("MeetingRoomAgent", () => {
     const client = await openMeeting();
     const before = client.state!.progressScore;
     client.sendRaw({ type: "cf_agent_state", state: { ...client.state, progressScore: 100, phase: "debrief" } });
-    await sleep(300);
+    await client.until((c) => c.frames.some((f) => f.includes("cf_agent_state_error")), "the rejection");
     expect(client.state!.progressScore).toBe(before);
-    expect(client.frames.some((f) => f.includes("cf_agent_state_error"))).toBe(true);
+    expect(client.state!.phase).toBe("awaiting_user");
     client.close();
   });
 
   it("keeps history and the Decision Board after the agent restarts", async () => {
     const meetingId = newMeetingId();
-    const client = await TestClient.connect(meetingId);
-    await client.call("startMeeting", "Real-time video view counter");
-    await client.until((c) => c.state?.phase === "awaiting_user", "the opening exchange");
+    const client = await openMeeting(meetingId);
     await client.call("sendUserMessage", "I'd accept a single Postgres table for the first month.");
     await client.until((c) => c.state?.phase === "awaiting_user" && c.state.judging === false && c.state.decisions.length === 1, "the decision");
     const turnsBefore = client.turns().length;
     client.close();
 
-    const stub = env.MeetingRoomAgent.get(env.MeetingRoomAgent.idFromName(meetingId));
+    const stub = meetingStub(meetingId);
     await evictDurableObject(stub);
 
     const again = await TestClient.connect(meetingId);

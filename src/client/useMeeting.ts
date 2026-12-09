@@ -1,7 +1,11 @@
 import { useAgent } from "agents/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MeetingRoomAgent } from "../agent";
-import { INITIAL_PUBLIC_STATE, type PublicMeetingState, type PublicMessage, type ServerEvent } from "../schemas";
+import { INITIAL_PUBLIC_STATE, QuotaStatusSchema, type PublicMeetingState, type PublicMessage, type QuotaStatus } from "../schemas";
+import { finishReveal, mergeMessages, newCredits, parseServerEvent, spokenLine, type Notice } from "./feed";
+
+/** How long a toast stays up. */
+const NOTICE_MS = 6000;
 
 /**
  * Connects to one meeting's agent. Keeps the synced public state, the message
@@ -10,39 +14,52 @@ import { INITIAL_PUBLIC_STATE, type PublicMeetingState, type PublicMessage, type
  */
 export function useMeeting(meetingId: string) {
   const [state, setState] = useState<PublicMeetingState>(INITIAL_PUBLIC_STATE);
+  /** False until the first state sync, so the page doesn't flash the setup screen for a running meeting. */
+  const [synced, setSynced] = useState(false);
   const [messages, setMessages] = useState<PublicMessage[]>([]);
   const [revealQueue, setRevealQueue] = useState<string[]>([]);
   const [connected, setConnected] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const [notices, setNotices] = useState<Notice[]>([]);
+  /** The latest finished turn or credit, for the screen-reader announcer. */
+  const [announcement, setAnnouncement] = useState("");
   const historyLoaded = useRef(false);
+  const stateRef = useRef<PublicMeetingState | null>(null);
+  const messagesRef = useRef<PublicMessage[]>([]);
+  messagesRef.current = messages;
 
-  const merge = useCallback((incoming: PublicMessage[]) => {
-    setMessages((prev) => {
-      const byId = new Map(prev.map((m) => [m.id, m]));
-      for (const m of incoming) byId.set(m.id, m);
-      return [...byId.values()].sort((a, b) => a.seq - b.seq);
-    });
+  const merge = useCallback((incoming: PublicMessage[]) => setMessages((prev) => mergeMessages(prev, incoming)), []);
+
+  const pushNotices = useCallback((list: Notice[]) => {
+    if (list.length === 0) return;
+    setNotices((prev) => [...prev, ...list]);
+    setAnnouncement(list.map((n) => n.text).join(". "));
+    for (const n of list) setTimeout(() => setNotices((prev) => prev.filter((x) => x.id !== n.id)), NOTICE_MS);
   }, []);
 
   const agent = useAgent<MeetingRoomAgent, PublicMeetingState>({
     agent: "MeetingRoomAgent",
     name: meetingId,
-    onStateUpdate: (s) => setState(s),
-    onOpen: () => setConnected(true),
+    onStateUpdate: (s) => {
+      // Credits from the judge become toasts, but not the ones already there when the page loaded.
+      if (stateRef.current) pushNotices(newCredits(stateRef.current, s));
+      stateRef.current = s;
+      setState(s);
+      setSynced(true);
+    },
+    onOpen: () => {
+      setConnected(true);
+      setActionError(null);
+    },
     onClose: () => setConnected(false),
     onMessage: (event: MessageEvent) => {
-      let parsed: ServerEvent;
-      try {
-        parsed = JSON.parse(String(event.data)) as ServerEvent;
-      } catch {
-        return;
-      }
-      if (parsed.type === "archarena:turn") {
-        merge([parsed.message]);
-        // Only turns that arrive live get the typing animation, and never your own.
-        if (historyLoaded.current && parsed.message.speaker !== "user") {
-          setRevealQueue((q) => [...q, parsed.message.id]);
-        }
+      const parsed = parseServerEvent(event.data);
+      if (parsed?.type !== "archarena:turn") return;
+      merge([parsed.message]);
+      // Only turns that arrive live get the typing animation, and never your own.
+      if (historyLoaded.current && parsed.message.speaker !== "user") {
+        setRevealQueue((q) => [...q, parsed.message.id]);
       }
     },
   });
@@ -64,12 +81,15 @@ export function useMeeting(meetingId: string) {
     };
   }, [connected, agent, merge]);
 
-  const run = useCallback(async (fn: () => Promise<unknown>) => {
+  /** Runs one action; returns whether it succeeded, so the caller can undo optimistic UI. */
+  const run = useCallback(async (fn: () => Promise<unknown>): Promise<boolean> => {
     setActionError(null);
     try {
       await fn();
+      return true;
     } catch (e) {
       setActionError(errorText(e));
+      return false;
     }
   }, []);
 
@@ -89,12 +109,43 @@ export function useMeeting(meetingId: string) {
         setRevealQueue([]);
         return run(() => agent.stub.endMeeting());
       },
-      revealDone: (id: string) => setRevealQueue((q) => (q[0] === id ? q.slice(1) : q.filter((x) => x !== id))),
+      revealDone: (id: string) => {
+        setRevealQueue((q) => finishReveal(q, id));
+        const m = messagesRef.current.find((x) => x.id === id);
+        if (m) setAnnouncement(spokenLine(m));
+      },
     }),
     [agent, run],
   );
 
-  return { state, messages, revealQueue, connected, actionError, actions };
+  // An action's error wins; the meeting's own error shows until it is dismissed or replaced.
+  const serverError = state.error && state.error !== dismissedError ? state.error : null;
+  const error = actionError ?? serverError;
+  const dismissError = useCallback(() => {
+    setActionError(null);
+    setDismissedError(state.error);
+  }, [state.error]);
+
+  return { state, synced, messages, revealQueue, connected, error, dismissError, notices, announcement, actions };
+}
+
+/** Today's app-wide meeting allowance. Refreshed on demand (after starting or finishing a meeting). */
+export function useQuota() {
+  const [quota, setQuota] = useState<QuotaStatus | null>(null);
+  const refresh = useCallback(async () => {
+    try {
+      const res = await fetch("/api/quota", { cache: "no-store" });
+      if (!res.ok) return;
+      const parsed = QuotaStatusSchema.safeParse(await res.json());
+      if (parsed.success) setQuota(parsed.data);
+    } catch {
+      // Offline or the endpoint is down: the server still enforces the limit, so just show nothing.
+    }
+  }, []);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+  return { quota, refresh };
 }
 
 function errorText(e: unknown): string {

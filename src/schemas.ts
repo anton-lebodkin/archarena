@@ -148,7 +148,11 @@ export interface PublicMeetingState {
   blindSpotTotal: number;
   progressScore: number;
   tensionCount: number;
-  tensionLimit: number;
+  /** Rounds started so far (each message or "let them continue"); the meeting wraps up at maxRounds. */
+  round: number;
+  maxRounds: number;
+  /** This meeting wraps up once its estimated usage reaches this many neurons. */
+  meetingNeuronCap: number;
   epoch: number;
   error: string | null;
   usage: UsageTotals;
@@ -169,7 +173,9 @@ export const INITIAL_PUBLIC_STATE: PublicMeetingState = {
   blindSpotTotal: 3,
   progressScore: 0,
   tensionCount: 0,
-  tensionLimit: 2,
+  round: 0,
+  maxRounds: 10,
+  meetingNeuronCap: 2_000,
   epoch: 0,
   error: null,
   usage: { calls: 0, inputTokens: 0, outputTokens: 0, estimatedNeurons: 0 },
@@ -177,19 +183,43 @@ export const INITIAL_PUBLIC_STATE: PublicMeetingState = {
   debriefPending: false,
 };
 
-export interface PublicMessage {
-  id: string;
-  seq: number;
-  speaker: Speaker;
-  content: string;
-  attack: string | null;
-  ts: number;
-}
+export const PublicMessageSchema = z.object({
+  id: z.string(),
+  seq: z.number(),
+  speaker: z.enum([...SPEAKER_ROLES, "moderator", "user"]),
+  content: z.string(),
+  attack: z.string().nullable(),
+  ts: z.number(),
+});
+export type PublicMessage = z.infer<typeof PublicMessageSchema>;
 
 /** Events the agent broadcasts besides state sync. Prefixed so they can't collide with the SDK's own frames. */
-export type ServerEvent =
-  | { type: "archarena:turn"; message: PublicMessage }
-  | { type: "archarena:judge"; uncoveredIds: string[]; decisionIds: string[] };
+export const ServerEventSchema = z.object({ type: z.literal("archarena:turn"), message: PublicMessageSchema });
+export type ServerEvent = z.infer<typeof ServerEventSchema>;
+
+/** Today's app-wide meeting allowance, served at GET /api/quota. */
+export const QuotaStatusSchema = z.object({
+  meetingsPerDay: z.number(),
+  meetingsUsed: z.number(),
+  meetingsLeft: z.number(),
+  /** True once the app has stopped calling models today. */
+  exhausted: z.boolean(),
+  /** The next 00:00 UTC, in epoch milliseconds. */
+  resetsAt: z.number(),
+});
+export type QuotaStatus = z.infer<typeof QuotaStatusSchema>;
+
+/** Inputs of the callable methods, checked on the server. */
+export const TopicInputSchema = z
+  .string({ error: "Pick a topic between 3 and 200 characters." })
+  .trim()
+  .min(3, "Pick a topic between 3 and 200 characters.")
+  .max(200, "Pick a topic between 3 and 200 characters.");
+export const MessageInputSchema = z
+  .string({ error: "Write something first." })
+  .trim()
+  .min(1, "Write something first.")
+  .max(2000, "Keep it under 2,000 characters.");
 
 export const TOPIC_PRESETS = [
   "Real-time video view counter",

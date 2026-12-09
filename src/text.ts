@@ -1,26 +1,34 @@
-/** Lowercase, strip accents and punctuation, collapse whitespace. */
+/**
+ * Lowercase, strip accents, and turn everything but letters and digits (in any
+ * script) into single spaces. "+" and "#" survive so "C++" and "C#" stay distinct.
+ */
 export function normalize(text: string): string {
   return text
     .normalize("NFKD")
-    .replace(/[̀-ͯ]/g, "")
+    .replace(/\p{M}+/gu, "")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/[^\p{L}\p{N}+#]+/gu, " ")
     .trim();
 }
+
+/** Scripts written without spaces between words, where a quote can't be matched on word boundaries. */
+const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
 /** True when `quote` appears in `source`, ignoring case, punctuation and spacing. */
 export function quoteAppearsIn(quote: string, source: string): boolean {
   const q = normalize(quote);
   if (q.length < 3) return false;
-  return ` ${normalize(source)} `.includes(` ${q} `);
+  const s = normalize(source);
+  if (UNSPACED_SCRIPT.test(q)) return s.includes(q);
+  return ` ${s} `.includes(` ${q} `);
 }
 
-/** Keep at most `max` sentences. Models ignore length rules often enough that code enforces them. */
 /** Strips the stray punctuation and quotes models sometimes wrap a title in (":Payment Webhook Processor"). */
 export function cleanTitle(title: string): string {
   return title.replace(/^[\s:;,.\-–—"'`*#]+|[\s:;,.\-–—"'`*#]+$/g, "").replace(/\s+/g, " ");
 }
 
+/** Keep at most `max` sentences. Models ignore length rules often enough that code enforces them. */
 export function limitSentences(text: string, max: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) return clean;

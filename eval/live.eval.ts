@@ -17,7 +17,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { auditBlueprint, findLeakTerms, MAX_REGENERATIONS, parseGuardReply } from "../src/guardrail";
 import { acceptJudgeVerdict } from "../src/judge";
-import { createModelClient, estimateNeurons, isAbort, MODELS, type CallResult, type ModelChoice, type Role } from "../src/models";
+import { createModelClient, isAbort, MODELS, type CallResult, type ModelChoice, type Role } from "../src/models";
 import { debriefPrompt, guardPrompt, judgePrompt, scenarioPrompt, speakerPrompt, type TranscriptLine } from "../src/prompts";
 import {
   DebriefSchema,
@@ -44,6 +44,8 @@ const CANDIDATES: Array<{ name: string; speaker: ModelChoice }> = [
       mode: "prompted",
       maxOutputTokens: 400,
       temperature: 0.9,
+      timeoutMs: 30_000,
+      maxRetries: 0,
       options: { reasoningEffort: null },
     },
   },
@@ -75,7 +77,7 @@ async function timed<T>(key: string, fn: () => Promise<CallResult<T>>): Promise<
   try {
     const r = await fn();
     t.latencies.push(Date.now() - started);
-    t.neurons += estimateNeurons(r.model, r.usage.inputTokens, r.usage.outputTokens);
+    t.neurons += r.neurons;
     return r;
   } catch (err) {
     t.failures++;
@@ -96,7 +98,7 @@ function quantile(xs: number[], q: number): number {
 
 function clientFor(speaker: ModelChoice) {
   const models: Record<Role, ModelChoice> = { ...MODELS, speaker };
-  return createModelClient(env, "eval", models);
+  return createModelClient(env, { sessionAffinity: "eval", models });
 }
 
 // ---------------------------------------------------------------------------
@@ -106,12 +108,12 @@ describe("live models", () => {
 
   // One tiny call (a few neurons) to check the remote connection before spending more.
   it("preflight: reaches Workers AI", async () => {
-    const r = await createModelClient(env, "eval").text("guard", { system: "Reply with the single word OK.", prompt: "ping" });
+    const r = await createModelClient(env, { sessionAffinity: "eval" }).text("guard", { system: "Reply with the single word OK.", prompt: "ping" });
     console.log(`[preflight] ${r.model} replied ${JSON.stringify(r.value)}`);
   });
 
   it("writes blueprints that pass the audit", async () => {
-    const client = createModelClient(env, "eval");
+    const client = createModelClient(env, { sessionAffinity: "eval" });
     for (const topic of TOPICS) {
       let problems: string[] = [];
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -212,7 +214,7 @@ describe("live models", () => {
   }
 
   it("judge credits explicit mentions and ignores decoys", async () => {
-    const client = createModelClient(env, "eval");
+    const client = createModelClient(env, { sessionAffinity: "eval" });
     let credited = 0;
     let expected = 0;
     let falsePositives = 0;
@@ -252,7 +254,7 @@ describe("live models", () => {
   });
 
   it("debrief explains every missed blind spot", async () => {
-    const client = createModelClient(env, "eval");
+    const client = createModelClient(env, { sessionAffinity: "eval" });
     const first = blueprints[0];
     if (!first) return;
     const r = await timed("debrief", () =>
@@ -270,7 +272,7 @@ describe("live models", () => {
   });
 
   it("abort returns promptly", async () => {
-    const client = createModelClient(env, "eval");
+    const client = createModelClient(env, { sessionAffinity: "eval" });
     const bp = blueprints[0]?.bp;
     if (!bp) return;
     const controller = new AbortController();
