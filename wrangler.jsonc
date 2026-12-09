@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "archarena",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    // The Vite plugin builds the React client into the assets directory.
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/agents/*"]
+  },
+  "ai": { "binding": "AI" },
+  "durable_objects": {
+    "bindings": [{ "name": "MeetingRoomAgent", "class_name": "MeetingRoomAgent" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MeetingRoomAgent"] }],
+  "vars": {
+    // "default" is created automatically on first use. Create your own gateway
+    // in the dashboard (AI > AI Gateway) and put its id here to separate logs.
+    "AI_GATEWAY_ID": "default",
+    // Tests set this to "true" so no real model is called.
+    "USE_FAKE_MODELS": "false"
+  },
+  "observability": { "enabled": true }
+}

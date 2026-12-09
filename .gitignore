@@ -1,0 +1,18 @@
+# Dependencies and build output
+node_modules
+dist
+.wrangler
+*.tsbuildinfo
+coverage
+
+# Local secrets and environment: never commit
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+
+# Local tooling and logs
+.claude/
+.DS_Store
+*.log
+spike-results*.json

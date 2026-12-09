@@ -1,0 +1,200 @@
+import { z } from "zod";
+
+// ---------------------------------------------------------------------------
+// Speakers
+// ---------------------------------------------------------------------------
+
+export const SPEAKER_ROLES = ["pragmatist", "overengineer", "sre"] as const;
+export type SpeakerRole = (typeof SPEAKER_ROLES)[number];
+export type Speaker = SpeakerRole | "moderator" | "user";
+
+export const SPEAKER_LABELS: Record<Speaker, string> = {
+  pragmatist: "The Pragmatist",
+  overengineer: "The Over-Engineer",
+  sre: "The Paranoid SRE",
+  moderator: "Moderator",
+  user: "You",
+};
+
+// ---------------------------------------------------------------------------
+// Model outputs. Every one is validated before the app uses it.
+// ---------------------------------------------------------------------------
+
+export const BlindSpotSchema = z.object({
+  id: z.string().max(40).describe("Short id; the app replaces it with bs1..bs3"),
+  concept: z.string().min(2).max(80),
+  description: z.string().min(10).max(600),
+  leakTerms: z
+    .array(z.string().min(2).max(48))
+    .min(2)
+    .max(12)
+    .describe("Words or short phrases someone would use when hinting at this blind spot"),
+});
+export type BlindSpot = z.infer<typeof BlindSpotSchema>;
+
+export const PersonaCardSchema = z.object({
+  stance: z.string().min(10).max(500),
+  focusAreas: z.array(z.string().min(2).max(100)).min(2).max(6),
+});
+export type PersonaCard = z.infer<typeof PersonaCardSchema>;
+
+export const ScenarioBlueprintSchema = z.object({
+  title: z.string().min(3).max(100),
+  publicBrief: z.string().min(40).max(1500),
+  targetBlindSpots: z.array(BlindSpotSchema).length(3),
+  personaCards: z.object({
+    pragmatist: PersonaCardSchema,
+    overengineer: PersonaCardSchema,
+    sre: PersonaCardSchema,
+  }),
+});
+export type ScenarioBlueprint = z.infer<typeof ScenarioBlueprintSchema>;
+
+export const SpeakerTurnSchema = z.object({
+  coreProposal: z.string().min(5).max(500),
+  attackOnOpponent: z.string().max(300),
+  intentionalFlaw: z.string().min(3).max(400),
+});
+export type SpeakerTurn = z.infer<typeof SpeakerTurnSchema>;
+
+export const JudgeVerdictSchema = z.object({
+  uncovered: z
+    .array(
+      z.object({
+        /** Written first, so the model has to connect the quote to the failure before naming an id. */
+        reason: z.string().max(400).optional(),
+        blindSpotId: z.string(),
+        evidenceQuote: z.string().min(3).max(400),
+      }),
+    )
+    .max(3),
+  decisions: z
+    .array(
+      z.object({
+        summary: z.string().min(5).max(240),
+        tradeOffAcknowledged: z.string().min(3).max(240),
+        evidenceQuote: z.string().min(3).max(400),
+      }),
+    )
+    .max(3),
+});
+export type JudgeVerdict = z.infer<typeof JudgeVerdictSchema>;
+
+const ScoreSchema = z.object({
+  score: z.number().int().min(1).max(5),
+  comment: z.string().min(3).max(700),
+});
+
+export const DebriefSchema = z.object({
+  criticalThinking: ScoreSchema,
+  tradeOffReasoning: ScoreSchema,
+  communicationClarity: ScoreSchema,
+  missedExplanations: z
+    .array(z.object({ blindSpotId: z.string(), whyItMatters: z.string().min(3).max(500) }))
+    .max(3),
+  strongestMoment: z.string().max(500),
+  nextTimeTry: z.array(z.string().min(3).max(240)).max(3),
+});
+export type Debrief = z.infer<typeof DebriefSchema>;
+
+// ---------------------------------------------------------------------------
+// What the browser may see. Nothing in here may contain a blind spot before
+// the debrief: the agent's state is broadcast to every connected client.
+// ---------------------------------------------------------------------------
+
+export type Phase = "setup" | "debating" | "awaiting_user" | "debrief";
+
+export interface Decision {
+  id: string;
+  summary: string;
+  tradeOffAcknowledged: string;
+}
+
+export interface UsageTotals {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedNeurons: number;
+}
+
+export interface PublicDebrief {
+  scores: {
+    criticalThinking: { score: number; comment: string };
+    tradeOffReasoning: { score: number; comment: string };
+    communicationClarity: { score: number; comment: string };
+  } | null;
+  strongestMoment: string;
+  nextTimeTry: string[];
+  blindSpots: Array<{
+    id: string;
+    concept: string;
+    description: string;
+    uncoveredByUser: boolean;
+    whyItMatters: string | null;
+  }>;
+  personaFlaws: Array<{ speaker: SpeakerRole; flaws: string[] }>;
+}
+
+export interface PublicMeetingState {
+  phase: Phase;
+  topic: string | null;
+  title: string | null;
+  publicBrief: string | null;
+  preparing: boolean;
+  speakingNow: SpeakerRole | null;
+  judging: boolean;
+  decisions: Decision[];
+  uncovered: Array<{ id: string; concept: string }>;
+  blindSpotTotal: number;
+  progressScore: number;
+  tensionCount: number;
+  tensionLimit: number;
+  epoch: number;
+  error: string | null;
+  usage: UsageTotals;
+  debrief: PublicDebrief | null;
+  debriefPending: boolean;
+}
+
+export const INITIAL_PUBLIC_STATE: PublicMeetingState = {
+  phase: "setup",
+  topic: null,
+  title: null,
+  publicBrief: null,
+  preparing: false,
+  speakingNow: null,
+  judging: false,
+  decisions: [],
+  uncovered: [],
+  blindSpotTotal: 3,
+  progressScore: 0,
+  tensionCount: 0,
+  tensionLimit: 2,
+  epoch: 0,
+  error: null,
+  usage: { calls: 0, inputTokens: 0, outputTokens: 0, estimatedNeurons: 0 },
+  debrief: null,
+  debriefPending: false,
+};
+
+export interface PublicMessage {
+  id: string;
+  seq: number;
+  speaker: Speaker;
+  content: string;
+  attack: string | null;
+  ts: number;
+}
+
+/** Events the agent broadcasts besides state sync. Prefixed so they can't collide with the SDK's own frames. */
+export type ServerEvent =
+  | { type: "archarena:turn"; message: PublicMessage }
+  | { type: "archarena:judge"; uncoveredIds: string[]; decisionIds: string[] };
+
+export const TOPIC_PRESETS = [
+  "Real-time video view counter",
+  "Distributed rate limiter",
+  "Collaborative whiteboard sync",
+  "Payment webhook processor",
+  "Notification fan-out for 50M users",
+] as const;
