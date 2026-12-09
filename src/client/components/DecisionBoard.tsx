@@ -1,25 +1,37 @@
+import { useState } from "react";
+import { TURNS_PER_ROUND } from "../../moderator";
 import type { PublicMeetingState } from "../../schemas";
 
-const FREE_DAILY_NEURONS = 10_000;
-
+/**
+ * The brief, what you've found, what was agreed, and how much meeting is left.
+ * On narrow screens it collapses to a one-line summary under the debate.
+ */
 export function DecisionBoard({ state }: { state: PublicMeetingState }) {
+  const [open, setOpen] = useState(false);
   const found = state.uncovered.length;
   const hidden = Math.max(0, state.blindSpotTotal - found);
+  const usedShare = Math.min(100, Math.round((state.usage.estimatedNeurons / Math.max(1, state.meetingNeuronCap)) * 100));
 
   return (
-    <aside className="board" aria-label="Decision Board">
-      <section className="card">
-        <h3>Progress</h3>
-        <div className="progress" role="progressbar" aria-valuenow={state.progressScore} aria-valuemin={0} aria-valuemax={100}>
-          <div className="progress-fill" style={{ width: `${state.progressScore}%` }} />
-        </div>
-        <div className="progress-label">{state.progressScore} / 100</div>
-      </section>
+    <aside className={`board ${open ? "open" : ""}`} aria-label="Decision Board">
+      <button className="board-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span>
+          {found} of {state.blindSpotTotal} blind spots · {state.decisions.length} decision{state.decisions.length === 1 ? "" : "s"}
+        </span>
+        <span aria-hidden>{open ? "▾" : "▴"}</span>
+      </button>
+
+      {state.publicBrief && (
+        <details className="card brief" open>
+          <summary>The brief</summary>
+          <p>{state.publicBrief}</p>
+        </details>
+      )}
 
       <section className="card">
-        <h3>
+        <h2>
           Blind spots <span className="count">{found} of {state.blindSpotTotal} found</span>
-        </h3>
+        </h2>
         <ul className="spots">
           {state.uncovered.map((s) => (
             <li key={s.id} className="spot found">
@@ -44,7 +56,7 @@ export function DecisionBoard({ state }: { state: PublicMeetingState }) {
       </section>
 
       <section className="card">
-        <h3>Decisions</h3>
+        <h2>Decisions</h2>
         {state.decisions.length === 0 ? (
           <p className="muted small">Nothing agreed yet. Propose a choice and name its cost to get it on the board.</p>
         ) : (
@@ -59,32 +71,47 @@ export function DecisionBoard({ state }: { state: PublicMeetingState }) {
         )}
       </section>
 
+      <section className="card">
+        <h2>Progress</h2>
+        <div
+          className="progress"
+          role="progressbar"
+          aria-label="Progress score"
+          aria-valuenow={state.progressScore}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div className="progress-fill" style={{ width: `${state.progressScore}%` }} />
+        </div>
+        <div className="progress-label">{state.progressScore} / 100</div>
+      </section>
+
       {state.phase !== "debrief" && (
         <section className="card">
-          <h3>Tension</h3>
+          <h2>
+            Meeting clock{" "}
+            <span className="count">{state.round === 0 ? "Opening" : `Round ${state.round} of ${state.maxRounds}`}</span>
+          </h2>
           <div className="tension">
-            {Array.from({ length: state.tensionLimit }, (_, i) => (
+            {Array.from({ length: TURNS_PER_ROUND }, (_, i) => (
               <span key={i} className={`tdot ${i < state.tensionCount ? "on" : ""}`} />
             ))}
             <span className="muted small">
-              {state.phase === "awaiting_user" ? "Paused for you" : "They pause for you after each exchange"}
+              {state.phase === "awaiting_user" ? "Paused for you" : `They pause for you every ${TURNS_PER_ROUND} turns`}
             </span>
           </div>
         </section>
       )}
 
-      {state.publicBrief && (
-        <details className="card brief" open>
-          <summary>The brief</summary>
-          <p>{state.publicBrief}</p>
-        </details>
-      )}
-
       <section className="card usage">
-        <h3>Model usage</h3>
+        <h2>Model time</h2>
+        <div className="progress thin" aria-hidden>
+          <div className="progress-fill" style={{ width: `${usedShare}%` }} />
+        </div>
         <p className="small">
-          {state.usage.calls} calls · ~{state.usage.estimatedNeurons.toLocaleString()} neurons
-          <span className="muted"> of {FREE_DAILY_NEURONS.toLocaleString()} free per day</span>
+          ~{state.usage.estimatedNeurons.toLocaleString()} of {state.meetingNeuronCap.toLocaleString()} neurons this
+          meeting can use
+          <span className="muted"> · {state.usage.calls} model calls</span>
         </p>
       </section>
     </aside>

@@ -1,17 +1,37 @@
-import { useState } from "react";
-import { SPEAKER_LABELS, type PublicMeetingState, type PublicMessage } from "../../schemas";
+import { useEffect, useRef, useState } from "react";
+import { SPEAKER_LABELS, type PublicMeetingState, type PublicMessage, type QuotaStatus } from "../../schemas";
 import { Avatar } from "./DebateFeed";
+import { QuotaLine } from "./Setup";
 
-export function DebriefPanel({ state, messages }: { state: PublicMeetingState; messages: PublicMessage[] }) {
+export function DebriefPanel({
+  state,
+  messages,
+  quota,
+  onNewMeeting,
+}: {
+  state: PublicMeetingState;
+  messages: PublicMessage[];
+  quota: QuotaStatus | null;
+  onNewMeeting: () => void;
+}) {
   const [showTranscript, setShowTranscript] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
   const d = state.debrief;
+  const ready = d !== null;
+
+  // The controls you were using are gone once the meeting ends: move focus to the debrief.
+  useEffect(() => {
+    heading.current?.focus();
+  }, [ready]);
 
   if (!d) {
     return (
       <section className="debrief">
-        <div className="preparing">
+        <div className="preparing" role="status">
           <div className="spinner" aria-hidden />
-          <h2>Writing your debrief</h2>
+          <h2 ref={heading} tabIndex={-1}>
+            Writing your debrief
+          </h2>
           <p>The judge is going through the meeting.</p>
         </div>
       </section>
@@ -20,7 +40,9 @@ export function DebriefPanel({ state, messages }: { state: PublicMeetingState; m
 
   return (
     <section className="debrief">
-      <h2>Debrief</h2>
+      <h2 ref={heading} tabIndex={-1}>
+        Debrief
+      </h2>
 
       {d.scores && (
         <div className="scores">
@@ -32,9 +54,9 @@ export function DebriefPanel({ state, messages }: { state: PublicMeetingState; m
             ] as const
           ).map(([label, s]) => (
             <div className="score card" key={label}>
-              <div className="score-num">
+              <div className="score-num" aria-label={`${s.score} out of 5`}>
                 {s.score}
-                <span>/5</span>
+                <span aria-hidden>/5</span>
               </div>
               <div className="score-label">{label}</div>
               <p className="small">{s.comment}</p>
@@ -97,9 +119,15 @@ export function DebriefPanel({ state, messages }: { state: PublicMeetingState; m
           ))}
       </div>
 
-      <button className="ghost" onClick={() => setShowTranscript((v) => !v)}>
-        {showTranscript ? "Hide transcript" : "Show transcript"}
-      </button>
+      <div className="debrief-actions">
+        <button className="ghost" aria-expanded={showTranscript} onClick={() => setShowTranscript((v) => !v)}>
+          {showTranscript ? "Hide transcript" : "Show transcript"}
+        </button>
+        <button className="primary" onClick={onNewMeeting}>
+          Start another meeting
+        </button>
+      </div>
+      <QuotaLine quota={quota} />
       {showTranscript && (
         <ol className="transcript">
           {messages.map((m) => (

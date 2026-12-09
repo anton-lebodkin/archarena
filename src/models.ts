@@ -1,7 +1,7 @@
 import { CloudflareAIError, createAI, type ModelOptions } from "agents/models/ai-sdk";
-import { generateText, Output } from "ai";
-import type { z } from "zod";
-import { createFakeModelClient, FAKE_CONFIG } from "./fakes";
+import { generateText, NoObjectGeneratedError, Output } from "ai";
+import { ZodError, type z } from "zod";
+import { createFakeModelClient } from "./fakes";
 import { extractJsonObject } from "./text";
 
 export type Role = "scenario" | "speaker" | "guard" | "judge" | "debrief";
@@ -22,6 +22,10 @@ export interface ModelChoice {
   mode: CallMode;
   maxOutputTokens: number;
   temperature: number;
+  /** Each request is cancelled after this long, so a hung call can't leave a meeting stuck. */
+  timeoutMs: number;
+  /** The AI SDK's own retries on failed requests. 0 where the caller already retries (speakers, guard). */
+  maxRetries: number;
   options?: ModelOptions;
 }
 
@@ -42,15 +46,32 @@ const GPT_OSS_120B = "@cf/openai/gpt-oss-120b";
  * give them `options: { reasoningEffort: null }` unless the role needs reasoning.
  */
 export const MODELS: Record<Role, ModelChoice> = {
-  scenario: { id: LLAMA_33, mode: "json", maxOutputTokens: 2000, temperature: 0.8 },
-  speaker: { id: LLAMA_33, mode: "json", maxOutputTokens: 400, temperature: 0.9 },
-  guard: { id: GLM_47_FLASH, mode: "text", maxOutputTokens: 24, temperature: 0, options: { reasoningEffort: null } },
+  scenario: { id: LLAMA_33, mode: "json", maxOutputTokens: 2000, temperature: 0.8, timeoutMs: 60_000, maxRetries: 1 },
+  // Speakers regenerate on their own (see produceTurn), so the SDK doesn't retry them too.
+  speaker: { id: LLAMA_33, mode: "json", maxOutputTokens: 400, temperature: 0.9, timeoutMs: 30_000, maxRetries: 0 },
+  guard: {
+    id: GLM_47_FLASH,
+    mode: "text",
+    maxOutputTokens: 24,
+    temperature: 0,
+    timeoutMs: 15_000,
+    maxRetries: 0,
+    options: { reasoningEffort: null },
+  },
   // The judge and debrief return lists, which JSON mode leaves empty (see CallMode).
   // gpt-oss-120b judges: on eval/judge.eval.ts it made 1 false credit on 10
   // near-miss messages where Llama 3.3 made 3-4, at the same cost per call.
   // maxOutputTokens covers its reasoning as well as the JSON.
-  judge: { id: GPT_OSS_120B, mode: "prompted", maxOutputTokens: 3000, temperature: 0, options: { reasoningEffort: "low" } },
-  debrief: { id: LLAMA_33, mode: "prompted", maxOutputTokens: 1600, temperature: 0.3 },
+  judge: {
+    id: GPT_OSS_120B,
+    mode: "prompted",
+    maxOutputTokens: 3000,
+    temperature: 0,
+    timeoutMs: 45_000,
+    maxRetries: 1,
+    options: { reasoningEffort: "low" },
+  },
+  debrief: { id: LLAMA_33, mode: "prompted", maxOutputTokens: 1600, temperature: 0.3, timeoutMs: 60_000, maxRetries: 1 },
 };
 
 /** Neurons per million tokens [input, output], from each model's published price ($0.011 per 1,000 neurons). */
@@ -75,7 +96,16 @@ export interface Usage {
 export interface CallResult<T> {
   value: T;
   model: string;
+  /** Summed over every request the call made (a repair attempt or a fallback adds one). */
   usage: Usage;
+  neurons: number;
+}
+
+/** One request's usage, reported as soon as the response arrives, whether or not its output was usable. */
+export interface UsageReport extends Usage {
+  role: Role;
+  model: string;
+  neurons: number;
 }
 
 export interface ModelRequest {
@@ -95,20 +125,27 @@ export interface ModelEnv {
   AI: Ai;
   AI_GATEWAY_ID: string;
   USE_FAKE_MODELS: string;
+  /** Set only by `npm run dev:fake`, so fake speakers "think" long enough to click Interrupt. */
+  FAKE_SPEAKER_DELAY_MS?: string;
 }
 
-/** `models` replaces the role table; only the live eval passes it, to compare candidates. */
-export function createModelClient(env: ModelEnv, sessionAffinity?: string, models: Record<Role, ModelChoice> = MODELS): ModelClient {
+export interface ModelClientOptions {
+  sessionAffinity?: string;
+  /** Replaces the role table; only the live evals pass it, to compare candidates. */
+  models?: Record<Role, ModelChoice>;
+  /** Called once per model request with its usage. Awaited, so the caller can enforce budgets. */
+  onUsage?: (report: UsageReport) => void | Promise<void>;
+}
+
+export function createModelClient(env: ModelEnv, opts: ModelClientOptions = {}): ModelClient {
   if (String(env.USE_FAKE_MODELS) === "true") {
-    // Set only by `npm run dev:fake`, so speakers "think" long enough to click Interrupt.
-    const delay = Number((env as { FAKE_SPEAKER_DELAY_MS?: string }).FAKE_SPEAKER_DELAY_MS);
-    if (delay > 0) FAKE_CONFIG.speakerDelayMs = delay;
-    return createFakeModelClient();
+    const delay = Number(env.FAKE_SPEAKER_DELAY_MS);
+    return createFakeModelClient({ speakerDelayMs: delay > 0 ? delay : undefined, onUsage: opts.onUsage });
   }
-  return createWorkersAIClient(env, models, sessionAffinity);
+  return createWorkersAIClient(env, opts.models ?? MODELS, opts);
 }
 
-function toUsage(u: { inputTokens: number | undefined; outputTokens: number | undefined } | undefined): Usage {
+function toUsage(u: { inputTokens?: number | undefined; outputTokens?: number | undefined } | undefined): Usage {
   return { inputTokens: u?.inputTokens ?? 0, outputTokens: u?.outputTokens ?? 0 };
 }
 
@@ -116,52 +153,88 @@ function addUsage(a: Usage, b: Usage): Usage {
   return { inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens };
 }
 
-function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>, sessionAffinity?: string): ModelClient {
+const NO_USAGE: Usage = { inputTokens: 0, outputTokens: 0 };
+
+/** The model answered, but not with output that passes the schema. Carries what the attempts used. */
+export class ModelOutputError extends Error {
+  override name = "ModelOutputError";
+  constructor(
+    message: string,
+    readonly usage: Usage,
+  ) {
+    super(message);
+  }
+}
+
+/** Whether a failed JSON-mode call is worth retrying as prompted JSON: only when the output was the problem. */
+export function isOutputProblem(err: unknown): boolean {
+  if (NoObjectGeneratedError.isInstance(err) || err instanceof ZodError || err instanceof ModelOutputError) return true;
+  const message = err instanceof Error ? err.message : "";
+  return /json mode|couldn.t be met|does not match (the )?schema/i.test(message);
+}
+
+function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>, opts: ModelClientOptions): ModelClient {
   // Every call goes through AI Gateway: free logs, caching and rate limits.
   const ai = createAI({ binding: env.AI, gateway: { id: env.AI_GATEWAY_ID || "default" } });
   const modelFor = (choice: ModelChoice) =>
     ai.languageModel(choice.id, {
       ...choice.options,
       // Same-meeting requests go to the same replica for prompt-cache hits (Workers AI only).
-      ...(sessionAffinity && choice.id.startsWith("@cf/") ? { sessionAffinity } : {}),
+      ...(opts.sessionAffinity && choice.id.startsWith("@cf/") ? { sessionAffinity: opts.sessionAffinity } : {}),
     });
+  const signalFor = (choice: ModelChoice, req: ModelRequest) => {
+    const timeout = AbortSignal.timeout(choice.timeoutMs);
+    return req.abortSignal ? AbortSignal.any([req.abortSignal, timeout]) : timeout;
+  };
+  const report = async (role: Role, choice: ModelChoice, usage: Usage) => {
+    await opts.onUsage?.({ role, model: choice.id, ...usage, neurons: estimateNeurons(choice.id, usage.inputTokens, usage.outputTokens) });
+  };
 
-  async function plain(choice: ModelChoice, req: ModelRequest, system: string, prompt: string) {
+  async function plain(role: Role, choice: ModelChoice, req: ModelRequest, system: string, prompt: string) {
     const r = await generateText({
       model: modelFor(choice),
       system,
       prompt,
       maxOutputTokens: choice.maxOutputTokens,
       temperature: choice.temperature,
-      abortSignal: req.abortSignal,
-      maxRetries: 1,
+      abortSignal: signalFor(choice, req),
+      maxRetries: choice.maxRetries,
     });
-    return { text: r.text, usage: toUsage(r.totalUsage) };
+    const usage = toUsage(r.totalUsage);
+    await report(role, choice, usage);
+    return { text: r.text, usage };
   }
 
-  async function prompted<T>(choice: ModelChoice, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }) {
+  async function prompted<T>(role: Role, choice: ModelChoice, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }) {
     const system = `${req.system}\n\nRespond with ONE JSON object and nothing else. Shape:\n${req.shapeHint}`;
-    let usage: Usage = { inputTokens: 0, outputTokens: 0 };
-    const first = await plain(choice, req, system, req.prompt);
-    usage = addUsage(usage, first.usage);
+    const first = await plain(role, choice, req, system, req.prompt);
     const parsed = tryParse(schema, first.text);
-    if (parsed.ok) return { value: parsed.value, usage };
+    if (parsed.ok) return { value: parsed.value, usage: first.usage };
     // One repair attempt, telling the model exactly what was wrong.
     const repair = await plain(
+      role,
       choice,
       req,
       system,
       `${req.prompt}\n\nYour previous reply was not valid: ${parsed.error}\nPrevious reply:\n${first.text.slice(0, 2000)}\n\nReturn the corrected JSON object only.`,
     );
-    usage = addUsage(usage, repair.usage);
+    const usage = addUsage(first.usage, repair.usage);
     const second = tryParse(schema, repair.text);
     if (second.ok) return { value: second.value, usage };
-    throw new Error(`Model returned invalid JSON twice: ${second.error}`);
+    throw new ModelOutputError(`Model returned invalid JSON twice: ${second.error}`, usage);
   }
+
+  const result = <T>(choice: ModelChoice, value: T, usage: Usage): CallResult<T> => ({
+    value,
+    model: choice.id,
+    usage,
+    neurons: estimateNeurons(choice.id, usage.inputTokens, usage.outputTokens),
+  });
 
   return {
     async structured<T>(role: Role, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }) {
       const choice = models[role];
+      let spent = NO_USAGE;
       if (choice.mode === "json") {
         try {
           const r = await generateText({
@@ -171,28 +244,40 @@ function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>,
             output: Output.object({ schema }),
             maxOutputTokens: choice.maxOutputTokens,
             temperature: choice.temperature,
-            abortSignal: req.abortSignal,
-            maxRetries: 1,
+            abortSignal: signalFor(choice, req),
+            maxRetries: choice.maxRetries,
           });
-          return { value: schema.parse(r.output), model: choice.id, usage: toUsage(r.totalUsage) };
+          const usage = toUsage(r.totalUsage);
+          await report(role, choice, usage);
+          return result(choice, schema.parse(r.output), usage);
         } catch (err) {
-          if (isAbort(err) || friendlyAIError(err)) throw err;
-          // JSON mode can fail ("couldn't be met"); fall back to prompting for JSON once.
+          // Only bad output is worth a second try as prompted JSON; a failed request, a timeout
+          // or an exhausted allowance would just fail again and cost more.
+          if (!isOutputProblem(err)) throw err;
+          if (NoObjectGeneratedError.isInstance(err) && err.usage) {
+            spent = toUsage(err.usage);
+            await report(role, choice, spent);
+          }
         }
       }
-      const r = await prompted(choice, schema, req);
-      return { ...r, model: choice.id };
+      try {
+        const r = await prompted(role, choice, schema, req);
+        return result(choice, r.value, addUsage(spent, r.usage));
+      } catch (err) {
+        if (err instanceof ModelOutputError) throw new ModelOutputError(err.message, addUsage(spent, err.usage));
+        throw err;
+      }
     },
 
     async text(role: Role, req: ModelRequest) {
       const choice = models[role];
-      const r = await plain(choice, req, req.system, req.prompt);
-      return { value: r.text, model: choice.id, usage: r.usage };
+      const r = await plain(role, choice, req, req.system, req.prompt);
+      return result(choice, r.text, r.usage);
     },
   };
 }
 
-function tryParse<T>(schema: z.ZodType<T>, text: string): { ok: true; value: T } | { ok: false; error: string } {
+export function tryParse<T>(schema: z.ZodType<T>, text: string): { ok: true; value: T } | { ok: false; error: string } {
   let raw: unknown;
   try {
     raw = extractJsonObject(text);
@@ -210,18 +295,31 @@ function tryParse<T>(schema: z.ZodType<T>, text: string): { ok: true; value: T }
   };
 }
 
+const errorName = (err: unknown) => (typeof err === "object" && err !== null && "name" in err ? String(err.name) : "");
+
+/** Cancelled on purpose (Interrupt, a new round, the meeting ending). */
 export function isAbort(err: unknown): boolean {
-  return (
-    (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) ||
-    (typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "AbortError")
-  );
+  return errorName(err) === "AbortError";
+}
+
+/** Cancelled because the model took longer than its role's timeout. */
+export function isTimeout(err: unknown): boolean {
+  return errorName(err) === "TimeoutError";
+}
+
+/** Workers AI error 3036: the account's daily free allocation is used up until 00:00 UTC. */
+export function isAllowanceExhausted(err: unknown): boolean {
+  const text = err instanceof Error ? `${err.message} ${(err as { responseBody?: string }).responseBody ?? ""}` : String(err);
+  return /3036|daily free allocation/i.test(text);
 }
 
 /** A message for the person using the app, or null when the error isn't theirs to act on. */
 export function friendlyAIError(err: unknown): string | null {
-  const text = err instanceof Error ? `${err.message} ${(err as { responseBody?: string }).responseBody ?? ""}` : String(err);
-  if (/3036|daily free allocation/i.test(text)) {
-    return "Today's free Workers AI allowance (10,000 neurons) is used up. It resets at 00:00 UTC.";
+  if (isAllowanceExhausted(err)) {
+    return "Today's free Workers AI allowance is used up. It resets at 00:00 UTC.";
+  }
+  if (isTimeout(err)) {
+    return "The model took too long to answer.";
   }
   if (err instanceof CloudflareAIError && err.code === "auth") {
     return "Workers AI rejected the request: sign in with `npx wrangler login` (local) or check the deployment.";

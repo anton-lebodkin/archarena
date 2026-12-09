@@ -8,7 +8,7 @@ import { env } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { FAKE_BLUEPRINT } from "../src/fakes";
 import { acceptJudgeVerdict } from "../src/judge";
-import { createModelClient, estimateNeurons, MODELS, type ModelChoice, type Role } from "../src/models";
+import { createModelClient, MODELS, type ModelChoice, type Role } from "../src/models";
 import { judgePrompt } from "../src/prompts";
 import { JudgeVerdictSchema, type ScenarioBlueprint } from "../src/schemas";
 
@@ -100,7 +100,7 @@ const JUDGES: Array<[string, ModelChoice]> = [["configured judge", MODELS.judge]
 
 for (const [name, judge] of JUDGES) it(`judge ${name}: paraphrased hits credited, near-misses not`, async () => {
   const models: Record<Role, ModelChoice> = { ...MODELS, judge };
-  const client = createModelClient(env, "eval-judge", models);
+  const client = createModelClient(env, { sessionAffinity: "eval-judge", models });
   let neurons = 0;
   let slowest = 0;
   let hits = 0;
@@ -116,7 +116,7 @@ for (const [name, judge] of JUDGES) it(`judge ${name}: paraphrased hits credited
       judgePrompt({ blueprint: c.blueprint, alreadyUncovered: already, transcript: [], userText: c.text }),
     );
     slowest = Math.max(slowest, Date.now() - started);
-    neurons += estimateNeurons(r.model, r.usage.inputTokens, r.usage.outputTokens);
+    neurons += r.neurons;
     const accepted = acceptJudgeVerdict(r.value, { userText: c.text, blindSpotIds: ids, alreadyUncovered: already, existingDecisions: [] });
     const got = accepted.uncoveredIds;
     const wrong = got.filter((id) => !c.want.includes(id));

@@ -1,0 +1,10 @@
+{
+  // The browser app. Worker types are included only because the client
+  // imports the agent's class type for its typed RPC stub.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["vite/client", "./worker-configuration.d.ts"]
+  },
+  "include": ["src/client", "worker-configuration.d.ts"]
+}
