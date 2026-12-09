@@ -47,8 +47,15 @@ export function acceptJudgeVerdict(
   return { uncoveredIds, decisions, rejected };
 }
 
-/** 75 points for blind spots, up to 25 for decisions with a stated trade-off. */
-export function progressScore(uncovered: number, total: number, decisions: number): number {
-  const spots = total > 0 ? Math.round((uncovered / total) * 75) : 0;
-  return Math.min(100, spots + Math.min(decisions, 5) * 5);
+/** What a found blind spot is worth after 0, 1 or 2 hints, as a share of its full points. */
+export const HINT_FACTORS = [1, 0.6, 0.4] as const;
+
+/**
+ * 75 points for blind spots, shared equally and reduced by the hints you used
+ * on each, plus up to 25 for decisions with a stated trade-off.
+ */
+export function progressScore(found: Array<{ hints?: number }>, total: number, decisions: number): number {
+  const each = total > 0 ? 75 / total : 0;
+  const spots = found.reduce((sum, f) => sum + each * (HINT_FACTORS[Math.min(f.hints ?? 0, 2)] ?? 0.4), 0);
+  return Math.min(100, Math.round(spots) + Math.min(decisions, 5) * 5);
 }

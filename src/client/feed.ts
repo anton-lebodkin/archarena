@@ -72,7 +72,29 @@ export function newCredits(prev: PublicMeetingState, next: PublicMeetingState): 
 
 /** One line for screen readers when a turn has finished appearing. */
 export function spokenLine(m: PublicMessage): string {
+  if (m.kind === "hint") return `Hint: ${m.content}`;
+  if (m.kind === "note" && m.note) return `Write-up of the blind spot you found: ${m.note.concept}. ${m.note.whatYouSpotted}`;
   return `${SPEAKER_LABELS[m.speaker]}: ${m.content}${m.attack ? ` ${m.attack}` : ""}`;
+}
+
+/**
+ * Split a write-up's numbered timeline ("1. A phone sends... 2. The reply...")
+ * into its steps. Returns null when the text isn't numbered.
+ */
+export function timelineSteps(text: string): string[] | null {
+  const parts = text
+    .split(/(?:^|\s)(?=\d{1,2}[.)]\s)/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2 || !parts.every((p) => /^\d{1,2}[.)]\s/.test(p))) return null;
+  return parts.map((p) => p.replace(/^\d{1,2}[.)]\s+/, ""));
+}
+
+/** How many hints are left, and whether one can be asked for now. */
+export function hintStatus(state: PublicMeetingState): { left: number; available: boolean } {
+  const left = Math.max(0, state.maxHints - state.hintsUsed);
+  const open = state.phase === "debating" || state.phase === "awaiting_user";
+  return { left, available: open && !state.hinting && left > 0 };
 }
 
 const PHASE_TITLES: Record<PublicMeetingState["phase"], string> = {

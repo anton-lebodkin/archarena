@@ -3,17 +3,20 @@ import { ZodError, z } from "zod";
 import {
   documentTitle,
   finishReveal,
+  hintStatus,
   isNearBottom,
   meetingIdFromPath,
   newCredits,
   newMeetingId,
   parseServerEvent,
+  timelineSteps,
   visibleMessages,
 } from "../src/client/feed";
+import { transcriptOf } from "../src/client/dictation";
 import { formatWait, limitsFrom, nextUtcMidnight, utcDay } from "../src/limits";
 import { friendlyAIError, isAbort, isAllowanceExhausted, isOutputProblem, isTimeout, ModelOutputError, tryParse } from "../src/models";
 import { INITIAL_PUBLIC_STATE, type PublicMessage } from "../src/schemas";
-import { normalize, quoteAppearsIn } from "../src/text";
+import { dropSentences, normalize, overlap, quoteAppearsIn, REPEAT_THRESHOLD } from "../src/text";
 
 describe("text matching across languages", () => {
   it("keeps letters in any script, drops accents, keeps C++ and C#", () => {
@@ -92,6 +95,9 @@ const msg = (id: string, seq: number, speaker: PublicMessage["speaker"] = "pragm
   content: `turn ${id}`,
   attack: null,
   ts: 0,
+  kind: "say",
+  replyTo: null,
+  note: null,
 });
 
 describe("meeting view helpers", () => {
@@ -143,5 +149,53 @@ describe("meeting view helpers", () => {
       "● Your turn · View counter · ArchArena",
     );
     expect(documentTitle(INITIAL_PUBLIC_STATE)).toBe("ArchArena");
+  });
+});
+
+describe("coaching helpers", () => {
+  it("spots a speaker restating an earlier proposal, but not a new one on the same subject", () => {
+    const earlier = "Start with a single Postgres table and a synchronous REST endpoint so we ship this sprint.";
+    expect(overlap("Keep a single Postgres table behind one synchronous REST endpoint and ship.", earlier)).toBeGreaterThanOrEqual(REPEAT_THRESHOLD);
+    expect(overlap("Batch inserts every second so Postgres sees a thousand writes instead of a million.", earlier)).toBeLessThan(REPEAT_THRESHOLD);
+    // Too few content words to judge.
+    expect(overlap("Ship it.", earlier)).toBe(0);
+  });
+
+  it("drops only the sentences that are flagged", () => {
+    const text = "Keep request ids for five minutes. A hot partition is a separate concern. Version 2.1 adds TTLs.";
+    expect(dropSentences(text, (s) => s.includes("hot partition"))).toBe("Keep request ids for five minutes. Version 2.1 adds TTLs.");
+    expect(dropSentences("", () => true)).toBe("");
+  });
+
+  it("splits a numbered timeline into steps, and leaves prose alone", () => {
+    expect(timelineSteps("1. A phone sends a ping. 2. The reply is lost. 3. It retries.")).toEqual([
+      "A phone sends a ping.",
+      "The reply is lost.",
+      "It retries.",
+    ]);
+    expect(timelineSteps("1) Alice edits. 2) Bob edits.")).toEqual(["Alice edits.", "Bob edits."]);
+    expect(timelineSteps("A phone sends a ping and the reply is lost.")).toBeNull();
+  });
+
+  it("offers a hint only while the meeting runs, one at a time, until they run out", () => {
+    const running = { ...INITIAL_PUBLIC_STATE, phase: "awaiting_user" as const, maxHints: 6 };
+    expect(hintStatus(running)).toEqual({ left: 6, available: true });
+    expect(hintStatus({ ...running, hinting: true }).available).toBe(false);
+    expect(hintStatus({ ...running, hintsUsed: 6 })).toEqual({ left: 0, available: false });
+    expect(hintStatus({ ...running, phase: "debrief" }).available).toBe(false);
+  });
+
+  it("puts dictated words together: settled ones first, then the guess still being revised", () => {
+    const result = (transcript: string, isFinal: boolean) => ({ isFinal, 0: { transcript } });
+    expect(transcriptOf([result("the cache ", true), result("will stampede", true), result(" when it", false)])).toEqual({
+      final: "the cache will stampede",
+      interim: "when it",
+    });
+  });
+
+  it("reads turns from older meetings, which have no kind", () => {
+    const old = { id: "a", seq: 1, speaker: "sre", content: "x", attack: "y", ts: 0 };
+    const parsed = parseServerEvent(JSON.stringify({ type: "archarena:turn", message: old }));
+    expect(parsed?.message).toMatchObject({ kind: "say", replyTo: null, note: null });
   });
 });
