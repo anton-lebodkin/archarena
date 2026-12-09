@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { MeetingRoomAgent } from "../src/agent";
 import { FAKE_BLUEPRINT, FAKE_CONFIG, resetFakes } from "../src/fakes";
 import { limitsFrom } from "../src/limits";
+import type { PublicMessage } from "../src/schemas";
 import { TestClient } from "./client";
 import { getQuota, meetingStub, newMeetingId, openMeeting, resetBudget, sleep, TOPIC } from "./helpers";
 
@@ -128,7 +129,10 @@ describe("timing", () => {
     await client.call("sendUserMessage", `My worries: ${bs1.term}, ${bs2.term} and ${bs3.term}.`);
     await client.debrief();
     expect(client.state!.uncovered.map((u) => u.id)).toEqual(["bs1", "bs2", "bs3"]);
-    expect(client.turns().filter((t) => t.speaker === "moderator").at(-1)!.content).toMatch(/found every blind spot/);
+    const moderatorLines = client.turns().filter((t) => t.speaker === "moderator" && t.kind === "say");
+    expect(moderatorLines.at(-1)!.content).toMatch(/found every blind spot/);
+    // Each find still gets its write-up, after the meeting closes.
+    await client.until((c) => c.turns().filter((t) => t.kind === "note").length === 3 && c.state?.notesPending === 0, "three write-ups");
     client.close();
   });
 });
@@ -178,19 +182,26 @@ describe("restarts and storage", () => {
     const stub = meetingStub(meetingId);
     // Put the messages table back the way schema 1 left it.
     await runInDurableObject(stub, (agent: MeetingRoomAgent) => {
+      agent.sql`ALTER TABLE messages DROP COLUMN kind`;
+      agent.sql`ALTER TABLE messages DROP COLUMN reply_to`;
+      agent.sql`ALTER TABLE messages DROP COLUMN data`;
       agent.sql`ALTER TABLE messages ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`;
       agent.sql`UPDATE meta SET value = '1' WHERE key = 'schema_version'`;
     });
     await evictDurableObject(stub);
 
     const again = await TestClient.connect(meetingId);
-    expect(await again.call<unknown[]>("getHistory")).toHaveLength(turns);
+    const history = await again.call<PublicMessage[]>("getHistory");
+    expect(history).toHaveLength(turns);
+    // Old lines read as ordinary debate lines.
+    expect(history.every((m) => m.kind === "say" && m.note === null)).toBe(true);
     const { columns, version } = await runInDurableObject(stub, (agent: MeetingRoomAgent) => ({
       columns: agent.sql<{ name: string }>`SELECT name FROM pragma_table_info('messages')`.map((r) => r.name),
       version: agent.sql<{ value: string }>`SELECT value FROM meta WHERE key = 'schema_version'`[0]!.value,
     }));
     expect(columns).not.toContain("epoch");
-    expect(version).toBe("2");
+    expect(columns).toEqual(expect.arrayContaining(["kind", "reply_to", "data"]));
+    expect(version).toBe("3");
     again.close();
   });
 

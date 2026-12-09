@@ -101,6 +101,7 @@ export function useMeeting(meetingId: string) {
         return run(() => agent.stub.sendUserMessage(text));
       },
       continueDebate: () => run(() => agent.stub.continueDebate()),
+      hint: () => run(() => agent.stub.requestHint()),
       interrupt: () => {
         setRevealQueue([]); // show whatever was being typed out in full
         return run(() => agent.stub.interrupt());

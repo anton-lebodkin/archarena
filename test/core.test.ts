@@ -179,9 +179,15 @@ describe("judge acceptance", () => {
   });
 
   it("scores progress", () => {
-    expect(progressScore(0, 3, 0)).toBe(0);
-    expect(progressScore(3, 3, 0)).toBe(75);
-    expect(progressScore(3, 3, 9)).toBe(100);
+    const found = (...hints: number[]) => hints.map((h) => ({ hints: h }));
+    expect(progressScore([], 3, 0)).toBe(0);
+    expect(progressScore(found(0, 0, 0), 3, 0)).toBe(75);
+    expect(progressScore(found(0, 0, 0), 3, 9)).toBe(100);
+    // Each hint lowers what that blind spot is worth: 25, then 15, then 10.
+    expect(progressScore(found(1), 3, 0)).toBe(15);
+    expect(progressScore(found(2), 3, 0)).toBe(10);
+    expect(progressScore(found(5), 3, 0)).toBe(10);
+    expect(progressScore([{}], 3, 1)).toBe(30);
   });
 });
 
@@ -210,6 +216,7 @@ describe("text helpers", () => {
   });
 
   it("speaker turns reject missing fields", () => {
-    expect(SpeakerTurnSchema.safeParse({ coreProposal: "Use Postgres." }).success).toBe(false);
+    expect(SpeakerTurnSchema.safeParse({ proposal: "Use Postgres." }).success).toBe(false);
+    expect(SpeakerTurnSchema.safeParse({ reaction: "", proposal: "Use Postgres.", intentionalFlaw: "Ignoring backups." }).success).toBe(true);
   });
 });

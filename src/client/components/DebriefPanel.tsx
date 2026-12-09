@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { SPEAKER_LABELS, type PublicMeetingState, type PublicMessage, type QuotaStatus } from "../../schemas";
 import { Avatar } from "./DebateFeed";
+import { NoteCard } from "./NoteCard";
 import { QuotaLine } from "./Setup";
+
+const hintText = (n: number) => `${n} hint${n === 1 ? "" : "s"}`;
 
 export function DebriefPanel({
   state,
@@ -26,19 +29,24 @@ export function DebriefPanel({
 
   if (!d) {
     return (
-      <section className="debrief">
-        <div className="preparing" role="status">
-          <div className="spinner" aria-hidden />
-          <h2 ref={heading} tabIndex={-1}>
-            Writing your debrief
-          </h2>
-          <p>The judge is going through the meeting.</p>
-        </div>
-      </section>
+      <div className="debrief-scroll">
+        <section className="debrief">
+          <div className="preparing" role="status">
+            <div className="spinner" aria-hidden />
+            <h2 ref={heading} tabIndex={-1}>
+              Writing your debrief
+            </h2>
+            <p>The judge is going through the meeting.</p>
+          </div>
+        </section>
+      </div>
     );
   }
 
+  const notes = new Map(messages.filter((m) => m.kind === "note" && m.note).map((m) => [m.note!.spotId, m.note!]));
+
   return (
+    <div className="debrief-scroll">
     <section className="debrief">
       <h2 ref={heading} tabIndex={-1}>
         Debrief
@@ -67,18 +75,24 @@ export function DebriefPanel({
 
       <h3>The blind spots</h3>
       <ul className="reveal">
-        {d.blindSpots.map((b) => (
-          <li key={b.id} className={`card ${b.uncoveredByUser ? "found" : "missed"}`}>
-            <div className="reveal-head">
-              <strong>{b.concept}</strong>
-              <span className={`tag ${b.uncoveredByUser ? "tag-found" : "tag-missed"}`}>
-                {b.uncoveredByUser ? "You found it" : "Missed"}
-              </span>
-            </div>
-            <p>{b.description}</p>
-            {b.whyItMatters && <p className="small muted">Why it matters: {b.whyItMatters}</p>}
-          </li>
-        ))}
+        {d.blindSpots.map((b) => {
+          const note = b.uncoveredByUser ? notes.get(b.id) : undefined;
+          const hints = b.hints ?? 0;
+          return (
+            <li key={b.id} className={`card ${b.uncoveredByUser ? "found" : "missed"}`}>
+              <div className="reveal-head">
+                <strong>{b.concept}</strong>
+                <span className={`tag ${b.uncoveredByUser ? "tag-found" : "tag-missed"}`}>
+                  {b.uncoveredByUser ? "You found it" : "Missed"}
+                  {hints > 0 ? ` · ${hintText(hints)}` : ""}
+                </span>
+              </div>
+              <p>{b.description}</p>
+              {b.whyItMatters && <p className="small muted">Why it matters: {b.whyItMatters}</p>}
+              {note && <NoteCard note={note} hints={hints} compact />}
+            </li>
+          );
+        })}
       </ul>
 
       {d.strongestMoment && (
@@ -130,14 +144,15 @@ export function DebriefPanel({
       <QuotaLine quota={quota} />
       {showTranscript && (
         <ol className="transcript">
-          {messages.map((m) => (
+          {messages.filter((m) => m.kind !== "note").map((m) => (
             <li key={m.id}>
-              <strong>{SPEAKER_LABELS[m.speaker]}:</strong> {m.content}
+              <strong>{m.kind === "hint" ? "Hint" : SPEAKER_LABELS[m.speaker]}:</strong> {m.content}
               {m.attack && <em> {m.attack}</em>}
             </li>
           ))}
         </ol>
       )}
     </section>
+    </div>
   );
 }

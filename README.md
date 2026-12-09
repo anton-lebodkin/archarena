@@ -6,7 +6,7 @@ A simulated architecture review meeting. Three AI engineers argue about a system
 - **The Over-Engineer:** build it for planet scale.
 - **The Paranoid SRE:** what pages me at 3 a.m.?
 
-Each one is blind to some flaws. Three critical blind spots are hidden in the scenario. You interrupt, push back and propose trade-offs. A hidden judge credits the blind spots you uncover and puts your decisions on a live Decision Board. At the end, a debrief scores you and reveals everything.
+Each one is blind to some flaws. Three critical blind spots are hidden in the scenario. You interrupt, push back and propose trade-offs, by typing or by voice. The engineers answer your points, not just each other. A hidden judge credits the blind spots you uncover and puts your decisions on a live Decision Board. Every blind spot you find gets a short write-up in the style of a systems book. If you're stuck, ask the moderator for a hint, at a cost to your score. At the end, a debrief scores you and reveals everything.
 
 It runs on Cloudflare: a Durable Object (Agents SDK) per meeting, Workers AI behind AI Gateway, and a React client served as Workers Static Assets. It is built to stay on the **Free plan**.
 
@@ -92,6 +92,11 @@ browser ── WebSocket ──► MeetingRoomAgent (Durable Object, one per mee
   - First, free term matching against each blind spot's `leakTerms`.
   - Then a small model check (GLM-4.7-Flash). The check fails closed.
   - A leaking turn is regenerated up to 2 times; after that the moderator speaks instead.
+- **Speakers answer you.** After you speak, every responder is handed your message as "the point you must answer", sees its own earlier lines so it moves on rather than repeating them (a draft that restates one gets one more try), and puts a reaction before its proposal. In prompts you are "Trainee": a transcript line labelled "You" reads to a model told "You are The Pragmatist" as its own.
+- **A blind spot you raise stops being secret.** The guardrail only protects blind spots you haven't found. If a draft touches one while the judge is still reading your message, it waits for the judge (up to 25 s): once your point is credited, the speakers can discuss it with you instead of being steered away.
+- **Hints.** The moderator gives up to two per blind spot: a nudge toward the area, then a pointed question. They are checked against the blind spot's terms and replaced by a generic hint if they give it away. Speakers and the judge never see them. A blind spot found after one hint is worth 60% of its points; after two, 40%.
+- **Write-ups.** When the judge credits a blind spot, a queued task writes it up: what you spotted, the mechanism, a numbered failure in this system, two or three remedies with their costs, and where this team should start. Any sentence that touches a blind spot still hidden is cut before it's published.
+- **Voice input** uses the browser's own speech recognition (Web Speech API): free and serverless, in Chrome, Edge and Safari. Firefox doesn't have it, so the mic button isn't shown there. Dictated words land in the message box for you to edit before sending.
 - **Whole turns, typed out.** Workers AI JSON mode doesn't stream, and the guardrail has to read the whole turn first. So turns are generated whole and revealed with a typing animation.
 - **Interrupt.** It bumps an epoch and aborts the in-flight call. Any result tagged with an older epoch is thrown away. Every model call also has a per-role timeout, so a hung call hands the floor back to you instead of leaving the meeting stuck.
 - **Only real meetings are reachable.** The Worker routes only `/agents/meeting-room-agent/<16 hex characters>` and refuses WebSocket and HTTP requests from other sites' pages (`src/index.ts`). Callable inputs are checked with zod on the server.
@@ -99,7 +104,7 @@ browser ── WebSocket ──► MeetingRoomAgent (Durable Object, one per mee
 - **The judge runs in the background** (`this.queue()`), so it never blocks the meeting. Code checks every verdict: blind-spot ids must exist, and the evidence quote must appear in what you actually wrote. Hallucinated credit is rejected.
 - **Models are chosen in one file.** `src/models.ts` maps each role to a model:
   - Llama 3.3 70B writes the scenario, the speaker turns and the debrief. The scenario and speakers use Workers AI JSON mode. The debrief asks for JSON in the prompt instead, because JSON mode returned empty lists.
-  - gpt-oss-120b, with low reasoning, is the judge.
+  - gpt-oss-120b, with low reasoning, is the judge, writes hints and writes up found blind spots.
   - GLM-4.7-Flash is the guard.
 
   Moving a role to OpenAI, Google or Anthropic through AI Gateway means changing its id there, and that provider then bills per token.
@@ -117,6 +122,8 @@ Measured per call in the live eval (December 2026):
 | Guard check | GLM-4.7-Flash | ~2 |
 | Judge | gpt-oss-120b | ~29 |
 | Debrief | Llama 3.3 | ~97 |
+| Hint | gpt-oss-120b | ~60 (estimate) |
+| Blind spot write-up | gpt-oss-120b | ~75 (estimate) |
 
 A meeting with about 16 speaker turns, a few regenerations and 6 messages from you comes to roughly **1,150 neurons**. The allowance covers about 8 such meetings a day; the public deploy allows 3, so a long meeting can't push the rest out.
 
@@ -163,19 +170,21 @@ Other findings:
 | `src/agent.ts` | `MeetingRoomAgent`: meeting flow, private tables, callable methods, budgets |
 | `src/budget.ts` | `DailyBudget`: app-wide meetings and neurons per UTC day |
 | `src/limits.ts` | The four limits and their defaults |
-| `src/prompts.ts` | Scenario, persona, guard, judge and debrief prompts |
+| `src/prompts.ts` | Scenario, persona, guard, judge, hint, write-up and debrief prompts |
 | `src/schemas.ts` | Zod schemas, public state and event types, topic presets |
 | `src/models.ts` | Model routing, per-role timeouts and retries, JSON-mode fallback, usage reporting, friendly errors |
 | `src/moderator.ts` | Turn order, tension, pauses, phases |
 | `src/guardrail.ts` | Leak-term matcher, guard reply parser, blueprint audit |
 | `src/judge.ts` | Verdict validation, progress score |
 | `src/fakes.ts` | Scripted models for tests and `dev:fake` |
-| `src/client/` | React UI: setup, debate feed, composer, Decision Board, debrief; pure helpers in `feed.ts` |
+| `src/client/` | React UI: setup, debate feed, write-up cards, composer with voice input (`dictation.ts`), Decision Board, debrief; pure helpers in `feed.ts` |
 | `test/` | Unit and agent tests (Workers Vitest integration) |
 | `eval/` | Live model evaluation |
 
 ## Not checked yet
 
+- The reworked speaker prompt (reactions, no repeats), hints and write-ups on real models: so far only the scripted fakes have run them. The hint and write-up costs above are estimates.
+- Voice input with a real microphone.
 - Whether an aborted Workers AI call is still billed: compare the AI Gateway logs.
 - The judge on more topics than the two in `eval/judge.eval.ts`.
 - Blueprint quality varies between runs. Some blind spots are strong (clock skew in a rate limiter); others are thin (counter overflow in a view counter) or muddled ("remote allowance overcount" in a rate limiter).

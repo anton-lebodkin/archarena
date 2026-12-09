@@ -4,7 +4,7 @@ import { ZodError, type z } from "zod";
 import { createFakeModelClient } from "./fakes";
 import { extractJsonObject } from "./text";
 
-export type Role = "scenario" | "speaker" | "guard" | "judge" | "debrief";
+export type Role = "scenario" | "speaker" | "guard" | "judge" | "debrief" | "hint" | "note";
 
 /**
  * json:     Workers AI JSON mode through the AI SDK's Output.object (documented for Llama 3.3).
@@ -72,6 +72,27 @@ export const MODELS: Record<Role, ModelChoice> = {
     options: { reasoningEffort: "low" },
   },
   debrief: { id: LLAMA_33, mode: "prompted", maxOutputTokens: 1600, temperature: 0.3, timeoutMs: 60_000, maxRetries: 1 },
+  // Hints must steer without naming the answer, a negative constraint gpt-oss keeps better than Llama.
+  // The caller retries a hint that gives too much away, so the SDK doesn't retry too.
+  hint: {
+    id: GPT_OSS_120B,
+    mode: "prompted",
+    maxOutputTokens: 1500,
+    temperature: 0.5,
+    timeoutMs: 30_000,
+    maxRetries: 0,
+    options: { reasoningEffort: "low" },
+  },
+  // The write-up of a found blind spot: the longest prose in the app, so it gets the stronger writer.
+  note: {
+    id: GPT_OSS_120B,
+    mode: "prompted",
+    maxOutputTokens: 3000,
+    temperature: 0.4,
+    timeoutMs: 60_000,
+    maxRetries: 1,
+    options: { reasoningEffort: "low" },
+  },
 };
 
 /** Neurons per million tokens [input, output], from each model's published price ($0.011 per 1,000 neurons). */

@@ -43,8 +43,9 @@ describe("MeetingRoomAgent", () => {
     const client = await openMeeting();
     const turns = client.turns();
     expect(turns.map((t) => t.speaker)).toEqual(["moderator", "pragmatist", "overengineer", "moderator"]);
-    expect(turns[1]!.attack).toBeNull(); // nobody to attack right after the moderator
-    expect(turns[2]!.attack).toBeTruthy();
+    // The opener answers nobody; the next speaker answers the opener.
+    expect(turns[1]!.replyTo).toBeNull();
+    expect(turns[2]!.replyTo).toBe("pragmatist");
     expect(client.state).toMatchObject({ phase: "awaiting_user", title: FAKE_BLUEPRINT.title, speakingNow: null, tensionCount: 2 });
     client.close();
   });
@@ -57,7 +58,7 @@ describe("MeetingRoomAgent", () => {
       "What happens when a phone retries the same view ping after a timeout? You would double count it. I'd accept Redis counters if we cap memory at 2 GB.",
     );
     await client.until((c) => c.state?.phase === "awaiting_user" && c.state.judging === false, "responses and the judge");
-    expect(client.state!.uncovered).toEqual([{ id: "bs1", concept: bs1.concept }]);
+    expect(client.state!.uncovered).toEqual([{ id: "bs1", concept: bs1.concept, hints: 0 }]);
     expect(client.state!.decisions.map((d) => d.summary)).toEqual(["Accept Redis counters if we cap memory at 2 GB"]);
     expect(client.state!.progressScore).toBe(25 + 5);
 

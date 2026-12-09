@@ -51,11 +51,33 @@ export const ScenarioBlueprintSchema = z.object({
 export type ScenarioBlueprint = z.infer<typeof ScenarioBlueprintSchema>;
 
 export const SpeakerTurnSchema = z.object({
-  coreProposal: z.string().min(5).max(500),
-  attackOnOpponent: z.string().max(300),
+  /** Answers the point the moderator handed this speaker (your message, or the previous speaker's). Empty only when opening. */
+  reaction: z.string().max(500),
+  /** Where the speaker now stands: a concrete next step that moves the discussion on. */
+  proposal: z.string().min(5).max(400),
   intentionalFlaw: z.string().min(3).max(400),
 });
 export type SpeakerTurn = z.infer<typeof SpeakerTurnSchema>;
+
+/** A nudge toward a blind spot you haven't found, without naming it. */
+export const HintSchema = z.object({ hint: z.string().min(10).max(400) });
+
+/** The write-up shown once you find a blind spot, in the plain, careful style of a systems book. */
+export const BlindSpotNoteSchema = z.object({
+  /** How what you said points at the problem. */
+  whatYouSpotted: z.string().min(10).max(500),
+  /** The underlying principle, explained from the ground up. */
+  theProblem: z.string().min(20).max(1400),
+  /** A concrete step-by-step failure in this system. */
+  example: z.string().min(20).max(900),
+  approaches: z
+    .array(z.object({ name: z.string().min(2).max(80), howItWorks: z.string().min(5).max(400), tradeOff: z.string().min(5).max(300) }))
+    .min(1)
+    .max(4),
+  /** What to do here, given the brief's numbers and the team. */
+  inThisSystem: z.string().min(10).max(600),
+});
+export type BlindSpotNote = z.infer<typeof BlindSpotNoteSchema>;
 
 export const JudgeVerdictSchema = z.object({
   uncovered: z
@@ -110,6 +132,13 @@ export interface Decision {
   tradeOffAcknowledged: string;
 }
 
+export interface UncoveredSpot {
+  id: string;
+  concept: string;
+  /** Hints used on this blind spot before you found it; each one lowers what it's worth. */
+  hints?: number;
+}
+
 export interface UsageTotals {
   calls: number;
   inputTokens: number;
@@ -130,6 +159,8 @@ export interface PublicDebrief {
     concept: string;
     description: string;
     uncoveredByUser: boolean;
+    /** Hints used on it. */
+    hints: number;
     whyItMatters: string | null;
   }>;
   personaFlaws: Array<{ speaker: SpeakerRole; flaws: string[] }>;
@@ -144,8 +175,16 @@ export interface PublicMeetingState {
   speakingNow: SpeakerRole | null;
   judging: boolean;
   decisions: Decision[];
-  uncovered: Array<{ id: string; concept: string }>;
+  /** Blind spots you found, with how many hints you'd used on each by then. */
+  uncovered: UncoveredSpot[];
   blindSpotTotal: number;
+  /** A hint is being written. */
+  hinting: boolean;
+  hintsUsed: number;
+  /** Two per blind spot: a gentle nudge, then a pointed question. */
+  maxHints: number;
+  /** Write-ups of found blind spots still being written. */
+  notesPending: number;
   progressScore: number;
   tensionCount: number;
   /** Rounds started so far (each message or "let them continue"); the meeting wraps up at maxRounds. */
@@ -171,6 +210,10 @@ export const INITIAL_PUBLIC_STATE: PublicMeetingState = {
   decisions: [],
   uncovered: [],
   blindSpotTotal: 3,
+  hinting: false,
+  hintsUsed: 0,
+  maxHints: 6,
+  notesPending: 0,
   progressScore: 0,
   tensionCount: 0,
   round: 0,
@@ -183,13 +226,36 @@ export const INITIAL_PUBLIC_STATE: PublicMeetingState = {
   debriefPending: false,
 };
 
+const SpeakerSchema = z.enum([...SPEAKER_ROLES, "moderator", "user"]);
+
+/** say: a line in the debate. hint: the moderator's nudge. note: the write-up of a blind spot you found. */
+export const MESSAGE_KINDS = ["say", "hint", "note"] as const;
+export type MessageKind = (typeof MESSAGE_KINDS)[number];
+
+/** A published write-up. Looser than the model's schema: sentences that touched a hidden blind spot may have been cut. */
+export const PublicNoteSchema = z.object({
+  spotId: z.string(),
+  concept: z.string(),
+  whatYouSpotted: z.string(),
+  theProblem: z.string(),
+  example: z.string(),
+  approaches: z.array(z.object({ name: z.string(), howItWorks: z.string(), tradeOff: z.string() })),
+  inThisSystem: z.string(),
+});
+export type PublicNote = z.infer<typeof PublicNoteSchema>;
+
 export const PublicMessageSchema = z.object({
   id: z.string(),
   seq: z.number(),
-  speaker: z.enum([...SPEAKER_ROLES, "moderator", "user"]),
+  speaker: SpeakerSchema,
   content: z.string(),
+  /** Only in meetings from before reactions replaced the separate attack line. */
   attack: z.string().nullable(),
   ts: z.number(),
+  kind: z.enum(MESSAGE_KINDS).default("say"),
+  /** Whose point a speaker is answering. */
+  replyTo: SpeakerSchema.nullable().default(null),
+  note: PublicNoteSchema.nullable().default(null),
 });
 export type PublicMessage = z.infer<typeof PublicMessageSchema>;
 
