@@ -1,19 +1,12 @@
 {
+  // Worker code, tests and evals: Workers runtime types only, no DOM, so
+  // browser APIs can't creep into server code. The browser app and the build
+  // configs have their own projects; `npm run typecheck` checks all three.
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "target": "ES2022",
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
-    "jsx": "react-jsx",
-    "module": "ES2022",
-    "moduleResolution": "bundler",
-    "types": ["./worker-configuration.d.ts", "vite/client", "@cloudflare/vitest-plugin/types"],
-    "noEmit": true,
-    "isolatedModules": true,
-    "verbatimModuleSyntax": true,
-    "esModuleInterop": true,
-    "forceConsistentCasingInFileNames": true,
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "skipLibCheck": true
+    "lib": ["ES2023"],
+    "types": ["./worker-configuration.d.ts", "@cloudflare/vitest-plugin/types"]
   },
-  "include": ["src", "test", "eval", "vite.config.ts", "vitest.config.ts", "vitest.eval.config.ts", "worker-configuration.d.ts"]
+  "include": ["src", "test", "eval", "worker-configuration.d.ts"],
+  "exclude": ["src/client"]
 }

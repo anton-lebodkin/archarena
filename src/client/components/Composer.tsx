@@ -9,10 +9,11 @@ export function Composer({
   onEnd,
 }: {
   phase: Phase;
-  onSend: (text: string) => Promise<void>;
-  onInterrupt: () => Promise<void>;
-  onContinue: () => Promise<void>;
-  onEnd: () => Promise<void>;
+  /** Resolves false when the message wasn't accepted; the text is then put back. */
+  onSend: (text: string) => Promise<boolean>;
+  onInterrupt: () => Promise<boolean>;
+  onContinue: () => Promise<boolean>;
+  onEnd: () => Promise<boolean>;
 }) {
   const [text, setText] = useState("");
   const open = phase === "debating" || phase === "awaiting_user";
@@ -22,7 +23,9 @@ export function Composer({
     if (!canSend) return;
     const value = text.trim();
     setText("");
-    await onSend(value);
+    const ok = await onSend(value);
+    // Don't lose what was written; keep anything typed since, too.
+    if (!ok) setText((now) => (now ? `${value}\n${now}` : value));
   };
 
   return (
@@ -33,7 +36,8 @@ export function Composer({
         rows={3}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey) {
+          // Enter sends, Shift+Enter adds a line; Enter that confirms an IME composition does neither.
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
             void send();
           }
@@ -54,6 +58,7 @@ export function Composer({
         <button
           className="ghost"
           onClick={() => void onContinue()}
+          disabled={phase !== "awaiting_user"}
           style={{ visibility: phase === "awaiting_user" ? "visible" : "hidden" }}
         >
           Let them continue

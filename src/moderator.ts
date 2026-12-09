@@ -17,13 +17,13 @@ export interface ModeratorState {
   epoch: number;
 }
 
-/** Speaker turns per round before the floor goes back to you. */
+/** Speaker turns per round before the floor goes back to you. Every order below has this many. */
 export const TURNS_PER_ROUND = 2;
 
-const OPENING: SpeakerRole[] = ["pragmatist", "overengineer"];
+export const OPENING: readonly SpeakerRole[] = ["pragmatist", "overengineer"];
 
 /** After you speak, two personas respond; the SRE joins in two of every three rounds. */
-const RESPONSE_ORDERS: SpeakerRole[][] = [
+export const RESPONSE_ORDERS: readonly (readonly SpeakerRole[])[] = [
   ["sre", "pragmatist"],
   ["overengineer", "sre"],
   ["pragmatist", "overengineer"],
@@ -98,13 +98,22 @@ const PAUSE_LINES = [
   "Your turn. Push back on any of them, or propose a compromise we can write down.",
 ];
 
+/** Why a meeting ended. */
+export type EndReason = "user" | "all_uncovered" | "rounds" | "meeting_budget" | "daily_budget";
+
+const END_LINES: Record<EndReason, string> = {
+  user: "Meeting closed. Preparing your debrief.",
+  all_uncovered: "You've found every blind spot in this design. Let's stop here and go through the debrief.",
+  rounds: "We're out of time for this review. Let's go through the debrief.",
+  meeting_budget: "That's all the model time this meeting gets. Let's go through the debrief.",
+  daily_budget: "That's all the model time the app has today. Let's go through the debrief.",
+};
+
 export const moderatorLines = {
   opening: (title: string) =>
     `Welcome to the architecture review for "${title}". Pragmatist, open with a proposal; Over-Engineer, respond.`,
   pause: (rounds: number) => PAUSE_LINES[rounds % PAUSE_LINES.length] ?? PAUSE_LINES[0]!,
   fallback: (speaker: SpeakerRole) =>
     `${SPEAKER_LABELS[speaker]} is reconsidering their point. Let's keep moving.`,
-  allUncovered: () =>
-    "You've found every blind spot in this design. Let's stop here and go through the debrief.",
-  ended: () => "Meeting closed. Preparing your debrief.",
+  end: (reason: EndReason) => END_LINES[reason],
 };

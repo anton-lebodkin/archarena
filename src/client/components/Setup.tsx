@@ -1,21 +1,60 @@
-import { useState } from "react";
-import { TOPIC_PRESETS } from "../../schemas";
+import { useEffect, useRef, useState } from "react";
+import { formatWait } from "../../limits";
+import { TOPIC_PRESETS, type QuotaStatus } from "../../schemas";
 
-export function Setup({ preparing, onStart }: { preparing: boolean; onStart: (topic: string) => void }) {
-  const [topic, setTopic] = useState("");
-  const valid = topic.trim().length >= 3;
-
-  if (preparing) {
+/** One line on today's shared allowance, or null while it's unknown. */
+export function QuotaLine({ quota }: { quota: QuotaStatus | null }) {
+  if (!quota) return null;
+  if (quota.exhausted || quota.meetingsLeft <= 0) {
     return (
-      <section className="setup">
-        <div className="preparing">
-          <div className="spinner" aria-hidden />
-          <h2>Preparing the meeting</h2>
-          <p>Writing the brief, briefing three engineers, and hiding three blind spots for you to find.</p>
-        </div>
-      </section>
+      <p className="quota quota-out" role="status">
+        Today's free meetings are used up. New ones open at 00:00 UTC, in {formatWait(quota.resetsAt - Date.now())}.
+      </p>
     );
   }
+  return (
+    <p className="quota" role="status">
+      {quota.meetingsLeft} of {quota.meetingsPerDay} free meetings left today, shared by everyone trying this demo.
+    </p>
+  );
+}
+
+function Preparing() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <section className="setup">
+      <div className="preparing" role="status">
+        <div className="spinner" aria-hidden />
+        <h2>Preparing the meeting</h2>
+        <p>Writing the brief, briefing three engineers, and hiding three blind spots for you to find.</p>
+        <p className="muted small">
+          {seconds} s · usually 20–40 seconds
+        </p>
+      </div>
+    </section>
+  );
+}
+
+export function Setup({
+  preparing,
+  quota,
+  onStart,
+}: {
+  preparing: boolean;
+  quota: QuotaStatus | null;
+  onStart: (topic: string) => Promise<boolean>;
+}) {
+  const [topic, setTopic] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const valid = topic.trim().length >= 3;
+  const noneLeft = quota !== null && (quota.exhausted || quota.meetingsLeft <= 0);
+
+  if (preparing) return <Preparing />;
 
   return (
     <section className="setup">
@@ -28,10 +67,11 @@ export function Setup({ preparing, onStart }: { preparing: boolean; onStart: (to
         className="topic-form"
         onSubmit={(e) => {
           e.preventDefault();
-          if (valid) onStart(topic.trim());
+          if (valid && !noneLeft) void onStart(topic.trim());
         }}
       >
         <input
+          ref={input}
           autoFocus
           value={topic}
           maxLength={200}
@@ -39,17 +79,27 @@ export function Setup({ preparing, onStart }: { preparing: boolean; onStart: (to
           placeholder="What should the team design? e.g. Distributed rate limiter"
           aria-label="Design topic"
         />
-        <button type="submit" className="primary" disabled={!valid}>
+        <button type="submit" className="primary" disabled={!valid || noneLeft}>
           Start meeting
         </button>
       </form>
-      <div className="presets">
+      <div className="presets" role="group" aria-label="Example topics">
         {TOPIC_PRESETS.map((p) => (
-          <button key={p} className="chip" onClick={() => onStart(p)}>
+          <button
+            key={p}
+            type="button"
+            className="chip"
+            aria-pressed={topic === p}
+            onClick={() => {
+              setTopic(p);
+              input.current?.focus();
+            }}
+          >
             {p}
           </button>
         ))}
       </div>
+      <QuotaLine quota={quota} />
     </section>
   );
 }

@@ -9,7 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "deploy": "vite build && wrangler deploy",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json && tsc -p tsconfig.node.json",
     "types": "wrangler types",
     "test": "vitest run",
     "eval:live": "vitest run --config vitest.eval.config.ts eval/live.eval.ts",
