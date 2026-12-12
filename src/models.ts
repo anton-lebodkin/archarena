@@ -33,6 +33,8 @@ const LLAMA_33 = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const GLM_47_FLASH = "@cf/zai-org/glm-4.7-flash";
 const GPT_OSS_120B = "@cf/openai/gpt-oss-120b";
 
+const LOW_REASONING: Pick<ModelChoice, "options"> = { options: { reasoningEffort: "low" } };
+
 /**
  * Which model plays which role. This is the one place to change it. Moving a
  * role to an outside provider is a matter of changing `id` to its AI Gateway
@@ -45,8 +47,6 @@ const GPT_OSS_120B = "@cf/openai/gpt-oss-120b";
  * token budget they can spend all of it thinking and return an empty reply, so
  * give them `options: { reasoningEffort: null }` unless the role needs reasoning.
  */
-const LOW_REASONING: Pick<ModelChoice, "options"> = { options: { reasoningEffort: "low" } };
-
 export const MODELS: Record<Role, ModelChoice> = {
   scenario: { id: LLAMA_33, mode: "json", maxOutputTokens: 2000, temperature: 0.8, timeoutMs: 60_000, maxRetries: 1 },
   // Speakers regenerate on their own (see produceTurn), so the SDK doesn't retry them too.
@@ -196,13 +196,17 @@ function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>,
     return { text: r.text, usage };
   }
 
-  /** JSON mode. Output that fails the schema resolves to what the request cost, so the caller can fall back; anything else throws. */
+  /**
+   * JSON mode. Output that fails the schema resolves to what the request cost
+   * (already reported), so the caller can fall back and still count it; anything else throws.
+   */
   async function jsonMode<T>(role: Role, choice: ModelChoice, schema: z.ZodType<T>, req: ModelRequest): Promise<CallResult<T> | { spent: Usage }> {
     try {
       const r = await generateText({ ...settings(choice, req), system: req.system, prompt: req.prompt, output: Output.object({ schema }) });
       const usage = toUsage(r.totalUsage);
       await report(role, choice, usage);
-      return result(choice, schema.parse(r.output), usage);
+      const parsed = schema.safeParse(r.output);
+      return parsed.success ? result(choice, parsed.data, usage) : { spent: usage };
     } catch (err) {
       // Only bad output is worth a second try as prompted JSON; a failed request, a timeout
       // or an exhausted allowance would just fail again and cost more.

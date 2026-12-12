@@ -70,9 +70,9 @@ const JUDGE_WAIT_MS = 25_000;
 /** A meeting deletes itself (storage and all) this long after it was first opened. */
 const EXPIRE_AFTER_SECONDS = 7 * 24 * 60 * 60;
 
-/** A promise's outcome, with a failure logged instead of thrown. */
-async function attempt<T>(what: string, promise: PromiseLike<T>): Promise<Settled<T>> {
-  const r = await settle(promise);
+/** The outcome of `run`, with a failure (even one thrown before it returns a promise) logged instead of thrown. */
+async function attempt<T>(what: string, run: () => PromiseLike<T> | T): Promise<Settled<T>> {
+  const r = await settle(run);
   if (!r.ok) console.error(what, r.error);
   return r;
 }
@@ -91,7 +91,7 @@ async function attempt<T>(what: string, promise: PromiseLike<T>): Promise<Settle
 export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
   override initialState = INITIAL_PUBLIC_STATE;
 
-  private readonly store = createStore(this.ctx.storage.sql);
+  private readonly store = createStore(this.ctx.storage);
   /** Cancels the model call in flight; interrupting aborts it. */
   private inFlight: AbortController | null = null;
   private client: ModelClient | null = null;
@@ -138,7 +138,7 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     if (this.state.phase !== "setup" || this.state.preparing) throw new Error("This meeting has already started.");
     // Claim the meeting before awaiting anything, so a double click can't start it twice.
     this.patch({ preparing: true, topic: t, error: null });
-    const reserved = await attempt<Reservation>("couldn't reach the daily budget", this.budget.reserveMeeting(this.name, this.limits));
+    const reserved = await attempt<Reservation>("couldn't reach the daily budget", () => this.budget.reserveMeeting(this.name, this.limits));
     const refusal = !reserved.ok
       ? "Couldn't check today's meeting allowance. Try again in a moment."
       : !reserved.value.ok
@@ -401,7 +401,7 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
         return limitSentences((await this.models.structured("hint", HintSchema, prompt)).value.hint, 2);
       };
       const others = () => this.hidden(bp).filter((s) => s.id !== spot.id);
-      const drafted = await attempt("hint model failed", retryUntil(2, draft, (hint) => hintProblem(hint, spot, others())));
+      const drafted = await attempt("hint model failed", () => retryUntil(2, draft, (hint) => hintProblem(hint, spot, others())));
       if (!drafted.ok) {
         const friendly = this.noteModelError(drafted.error);
         if (this.dailyBudgetSpent) return this.patch({ error: friendly ?? "There's no model time left for hints." });
@@ -425,27 +425,28 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
   // debrief is written.
   // ---------------------------------------------------------------------------
 
-  async judgeUserMessage({ messageId }: { messageId: string }) {
+  // The payload is read inside `try`, so a bad one still runs `finally` and can't leave the board waiting.
+  async judgeUserMessage(payload: { messageId: string }) {
     try {
+      const { messageId } = payload;
       const userText = this.store.userText(messageId);
       if (userText === undefined || this.store.isJudged(messageId)) return;
       const bp = this.store.blueprint();
       // A message sent while the meeting was open still counts after it ends, until the debrief is written.
       if (!bp || this.state.debrief) return this.store.markJudged(messageId, "skipped");
-      const judged = await attempt("judge failed", this.judge(bp, userText, messageId));
-      if (!judged.ok) {
-        const friendly = this.noteModelError(judged.error);
-        if (friendly) this.patch({ error: friendly });
-      }
-      const log = judged.ok ? judged.value : { verdict: "error", accepted: "{}" };
-      this.store.markJudged(messageId, log.verdict, log.accepted);
+      const judged = await attempt("judge failed", () => this.judge(bp, userText, messageId));
+      if (judged.ok) return;
+      const friendly = this.noteModelError(judged.error);
+      if (friendly) this.patch({ error: friendly });
+      // A failure after the verdict was recorded keeps the verdict.
+      if (!this.store.isJudged(messageId)) this.store.markJudged(messageId, "error");
     } finally {
       this.patch({ judging: this.store.pendingJudgements() > 0 });
     }
   }
 
-  /** Ask the judge about one message, keep what holds up, and update the board. Returns the private log entry. */
-  private async judge(bp: ScenarioBlueprint, userText: string, messageId: string) {
+  /** Ask the judge about one message, keep what holds up, update the board and record the verdict. */
+  private async judge(bp: ScenarioBlueprint, userText: string, messageId: string): Promise<void> {
     const found = () => this.state.uncovered.map((u) => u.id);
     const { value } = await this.models.structured("judge", JudgeVerdictSchema, {
       ...judgePrompt({ blueprint: bp, alreadyUncovered: found(), transcript: this.store.transcript(8), userText }),
@@ -457,19 +458,21 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
       alreadyUncovered: found(),
       existingDecisions: this.state.decisions.map((d) => d.summary),
     });
-    const board = credit(this.state, accepted, bp, this.store.hintCounts());
+    const board = credit(this.state, accepted, bp, this.store.hintCounts(), () => crypto.randomUUID());
     this.patch({ ...board, notesPending: this.state.notesPending + accepted.uncoveredIds.length });
+    // In the same step as the credit: a speaker waiting on the judge sees both at once, and the log matches the board.
+    this.store.markJudged(messageId, JSON.stringify(value), JSON.stringify(accepted));
     // Each find gets a write-up, queued ahead of the debrief so the debrief can show it.
     for (const spotId of accepted.uncoveredIds) {
       if (!(await this.enqueue("writeNote", { spotId, messageId }))) this.patch({ notesPending: Math.max(0, this.state.notesPending - 1) });
     }
     if (board.uncovered.length >= bp.targetBlindSpots.length) await this.finishMeeting("all_uncovered");
-    return { verdict: JSON.stringify(value), accepted: JSON.stringify(accepted) };
   }
 
   /** The write-up of a blind spot you found, posted to the transcript. */
-  async writeNote({ spotId, messageId }: { spotId: string; messageId: string }) {
+  async writeNote(payload: { spotId: string; messageId: string }) {
     try {
+      const { spotId, messageId } = payload;
       const bp = this.store.blueprint();
       const spot = bp?.targetBlindSpots.find((s) => s.id === spotId);
       if (!bp || !spot || this.store.hasNote(spotId) || this.dailyBudgetSpent) return;
@@ -499,14 +502,13 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
       if (!bp) return this.patch({ debriefPending: false });
       const found = new Set(this.state.uncovered.map((u) => u.id));
       const hints = this.store.hintCounts();
-      const prompt = debriefPrompt({
-        blueprint: bp,
-        uncoveredIds: [...found],
-        hints,
-        decisions: this.state.decisions,
-        transcript: this.store.transcript(40),
-      });
-      const written = await attempt("debrief model failed", this.models.structured("debrief", DebriefSchema, prompt));
+      const written = await attempt("debrief model failed", () =>
+        this.models.structured(
+          "debrief",
+          DebriefSchema,
+          debriefPrompt({ blueprint: bp, uncoveredIds: [...found], hints, decisions: this.state.decisions, transcript: this.store.transcript(40) }),
+        ),
+      );
       this.patch({
         debrief: publicDebrief(bp, written.ok ? written.value.value : null, found, hints, this.store.personaFlaws()),
         debriefPending: false,
@@ -529,7 +531,7 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
 
   /** Puts a task on the durable queue. False (and logged) if that failed. */
   private async enqueue(task: QueuedTask, payload: object): Promise<boolean> {
-    return (await attempt(`couldn't queue ${task}`, this.queue(task, payload, { retry: { maxAttempts: 1 } }))).ok;
+    return (await attempt(`couldn't queue ${task}`, () => this.queue(task, payload, { retry: { maxAttempts: 1 } }))).ok;
   }
 
   // ---------------------------------------------------------------------------
@@ -552,7 +554,7 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
   private async onModelUsage(u: UsageReport) {
     this.store.logUsage(u);
     this.patch({ usage: addUsage(this.state.usage, u) });
-    const recorded = await attempt("couldn't report usage to the daily budget", this.budget.recordNeurons(u.neurons, this.limits));
+    const recorded = await attempt("couldn't report usage to the daily budget", () => this.budget.recordNeurons(u.neurons, this.limits));
     if (recorded.ok && recorded.value.exhausted) this.dailyBudgetSpent = true;
   }
 
@@ -560,13 +562,13 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
   private noteModelError(err: unknown): string | null {
     if (isAllowanceExhausted(err)) {
       this.dailyBudgetSpent = true;
-      void attempt("couldn't mark the budget exhausted", this.budget.markExhausted());
+      void attempt("couldn't mark the budget exhausted", () => this.budget.markExhausted());
     }
     return friendlyAIError(err);
   }
 
   private async releaseSlot() {
-    await attempt("couldn't give the meeting slot back", this.budget.releaseMeeting(this.name));
+    await attempt("couldn't give the meeting slot back", () => this.budget.releaseMeeting(this.name));
   }
 
   // ---------------------------------------------------------------------------
