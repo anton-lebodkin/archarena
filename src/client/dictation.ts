@@ -38,14 +38,14 @@ function recognitionClass(): RecognitionClass | null {
 
 /** Everything heard so far in this session: the settled words, then the guess still being revised. */
 export function transcriptOf(results: ArrayLike<RecognitionResult>): { final: string; interim: string } {
-  let final = "";
-  let interim = "";
-  for (let i = 0; i < results.length; i++) {
-    const r = results[i]!;
-    if (r.isFinal) final += r[0].transcript;
-    else interim += r[0].transcript;
-  }
-  return { final: final.trim(), interim: interim.trim() };
+  const all = Array.from(results);
+  const joined = (settled: boolean) =>
+    all
+      .filter((r) => r.isFinal === settled)
+      .map((r) => r[0].transcript)
+      .join("")
+      .trim();
+  return { final: joined(true), interim: joined(false) };
 }
 
 const ERRORS: Record<string, string> = {

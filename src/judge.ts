@@ -18,33 +18,42 @@ export function acceptJudgeVerdict(
   ctx: { userText: string; blindSpotIds: string[]; alreadyUncovered: Iterable<string>; existingDecisions: string[] },
 ): AcceptedVerdict {
   const known = new Set(ctx.blindSpotIds);
-  const seen = new Set(ctx.alreadyUncovered);
-  const rejected: string[] = [];
-  const uncoveredIds: string[] = [];
+  const found = new Set(ctx.alreadyUncovered);
+  const existing = new Set(ctx.existingDecisions.map(normalize));
+  const quoted = (quote: string) => quoteAppearsIn(quote, ctx.userText);
 
-  for (const u of verdict.uncovered) {
-    const id = u.blindSpotId.trim();
-    if (!known.has(id)) rejected.push(`unknown blind spot "${id}"`);
-    else if (seen.has(id)) rejected.push(`${id} already uncovered`);
-    else if (!quoteAppearsIn(u.evidenceQuote, ctx.userText)) rejected.push(`${id}: quote not in user text`);
-    else {
-      seen.add(id);
-      uncoveredIds.push(id);
-    }
-  }
+  // Folded in order: a second credit for the same blind spot in one verdict counts as already found.
+  const spots = verdict.uncovered.reduce<{ ids: string[]; rejected: string[] }>(
+    (acc, u) => {
+      const id = u.blindSpotId.trim();
+      const problem = !known.has(id)
+        ? `unknown blind spot "${id}"`
+        : found.has(id) || acc.ids.includes(id)
+          ? `${id} already uncovered`
+          : !quoted(u.evidenceQuote)
+            ? `${id}: quote not in user text`
+            : null;
+      return problem ? { ...acc, rejected: [...acc.rejected, problem] } : { ...acc, ids: [...acc.ids, id] };
+    },
+    { ids: [], rejected: [] },
+  );
 
-  const summaries = new Set(ctx.existingDecisions.map(normalize));
-  const decisions: AcceptedVerdict["decisions"] = [];
-  for (const d of verdict.decisions) {
-    const key = normalize(d.summary);
-    if (!quoteAppearsIn(d.evidenceQuote, ctx.userText)) rejected.push(`decision "${d.summary}": quote not in user text`);
-    else if (summaries.has(key)) rejected.push(`decision "${d.summary}": duplicate`);
-    else {
-      summaries.add(key);
-      decisions.push({ summary: d.summary.trim(), tradeOffAcknowledged: d.tradeOffAcknowledged.trim() });
-    }
-  }
-  return { uncoveredIds, decisions, rejected };
+  const decisions = verdict.decisions.reduce<{ kept: AcceptedVerdict["decisions"]; rejected: string[] }>(
+    (acc, d) => {
+      const key = normalize(d.summary);
+      const problem = !quoted(d.evidenceQuote)
+        ? `decision "${d.summary}": quote not in user text`
+        : existing.has(key) || acc.kept.some((k) => normalize(k.summary) === key)
+          ? `decision "${d.summary}": duplicate`
+          : null;
+      return problem
+        ? { ...acc, rejected: [...acc.rejected, problem] }
+        : { ...acc, kept: [...acc.kept, { summary: d.summary.trim(), tradeOffAcknowledged: d.tradeOffAcknowledged.trim() }] };
+    },
+    { kept: [], rejected: [] },
+  );
+
+  return { uncoveredIds: spots.ids, decisions: decisions.kept, rejected: [...spots.rejected, ...decisions.rejected] };
 }
 
 /** What a found blind spot is worth after 0, 1 or 2 hints, as a share of its full points. */

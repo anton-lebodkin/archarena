@@ -2,14 +2,13 @@
  * Lowercase, strip accents, and turn everything but letters and digits (in any
  * script) into single spaces. "+" and "#" survive so "C++" and "C#" stay distinct.
  */
-export function normalize(text: string): string {
-  return text
+export const normalize = (text: string): string =>
+  text
     .normalize("NFKD")
     .replace(/\p{M}+/gu, "")
     .toLowerCase()
     .replace(/[^\p{L}\p{N}+#]+/gu, " ")
     .trim();
-}
 
 /** Scripts written without spaces between words, where a quote can't be matched on word boundaries. */
 const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
@@ -24,18 +23,28 @@ export function quoteAppearsIn(quote: string, source: string): boolean {
 }
 
 /** Strips the stray punctuation and quotes models sometimes wrap a title in (":Payment Webhook Processor"). */
-export function cleanTitle(title: string): string {
-  return title.replace(/^[\s:;,.\-–—"'`*#]+|[\s:;,.\-–—"'`*#]+$/g, "").replace(/\s+/g, " ");
-}
+export const cleanTitle = (title: string): string =>
+  title.replace(/^[\s:;,.\-–—"'`*#]+|[\s:;,.\-–—"'`*#]+$/g, "").replace(/\s+/g, " ");
+
+/** Split only where punctuation is followed by a space and a new sentence, so "v2.1" stays whole. */
+const SENTENCE_BREAK = /(?<=[.!?])\s+(?=[A-Z0-9"'(\[])/;
+
+const sentences = (text: string): string[] => {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean ? clean.split(SENTENCE_BREAK) : [];
+};
 
 /** Keep at most `max` sentences. Models ignore length rules often enough that code enforces them. */
-export function limitSentences(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return clean;
-  // Split only where punctuation is followed by a space and a new sentence, so "v2.1" stays whole.
-  const sentences = clean.split(/(?<=[.!?])\s+(?=[A-Z0-9"'(\[])/);
-  return sentences.slice(0, max).join(" ");
-}
+export const limitSentences = (text: string, max: number): string => sentences(text).slice(0, max).join(" ");
+
+/** Drop every sentence that `isBad` flags. Used to scrub write-ups of anything still hidden. */
+export const dropSentences = (text: string, isBad: (sentence: string) => boolean): string =>
+  sentences(text)
+    .filter((sentence) => !isBad(sentence))
+    .join(" ");
+
+/** "1 hint", "2 hints". */
+export const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /** Pull the first JSON object out of a model reply that may wrap it in prose or code fences. */
 export function extractJsonObject(text: string): unknown {
@@ -71,13 +80,12 @@ const FILLER = new Set(
   ),
 );
 
-function contentWords(text: string): Set<string> {
-  return new Set(
+const contentWords = (text: string): Set<string> =>
+  new Set(
     normalize(text)
       .split(" ")
       .filter((w) => w.length >= 4 && !FILLER.has(w)),
   );
-}
 
 /**
  * How much of the shorter text's vocabulary the other one repeats, from 0 to 1
@@ -85,24 +93,11 @@ function contentWords(text: string): Set<string> {
  * earlier proposal in slightly different words.
  */
 export function overlap(a: string, b: string): number {
-  const x = contentWords(a);
-  const y = contentWords(b);
+  const [x, y] = [contentWords(a), contentWords(b)];
   const smaller = Math.min(x.size, y.size);
-  if (smaller < 3) return 0;
-  let shared = 0;
-  for (const w of x) if (y.has(w)) shared++;
-  return shared / smaller;
+  return smaller < 3 ? 0 : [...x].filter((w) => y.has(w)).length / smaller;
 }
 
 /** At this overlap a proposal counts as a repeat of an earlier one. */
 export const REPEAT_THRESHOLD = 0.6;
 
-/** Drop every sentence that `isBad` flags. Used to scrub write-ups of anything still hidden. */
-export function dropSentences(text: string, isBad: (sentence: string) => boolean): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return clean;
-  return clean
-    .split(/(?<=[.!?])\s+(?=[A-Z0-9"'(\[])/)
-    .filter((s) => !isBad(s))
-    .join(" ");
-}

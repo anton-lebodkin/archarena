@@ -45,51 +45,55 @@ export type ModeratorEvent =
   | { type: "interrupt" }
   | { type: "end" };
 
-export function reduce(s: ModeratorState, e: ModeratorEvent): ModeratorState {
-  switch (e.type) {
-    case "start":
-      if (s.phase !== "setup") return s;
-      return { ...s, phase: "debating", queue: [...OPENING], tensionCount: 0, epoch: s.epoch + 1 };
+type EventOf<T extends ModeratorEvent["type"]> = Extract<ModeratorEvent, { type: T }>;
 
-    case "speaker_done": {
-      if (s.phase !== "debating" || s.queue[0] !== e.speaker) return s;
+/** When an event applies (the phases it's allowed in, and an optional extra condition) and the state it leads to. */
+interface Transition<E extends ModeratorEvent> {
+  from: readonly Phase[];
+  when?: (s: ModeratorState, e: E) => boolean;
+  to: (s: ModeratorState, e: E) => ModeratorState;
+}
+
+/** You spoke or passed: a new round, with the next pair of responders. */
+const newRound = (s: ModeratorState): ModeratorState => ({
+  ...s,
+  phase: "debating",
+  queue: [...(RESPONSE_ORDERS[s.rounds % RESPONSE_ORDERS.length] ?? OPENING)],
+  tensionCount: 0,
+  rounds: s.rounds + 1,
+  epoch: s.epoch + 1,
+});
+
+/** The whole state machine, one entry per event. An event outside its phases changes nothing. */
+export const TRANSITIONS: { readonly [T in ModeratorEvent["type"]]: Transition<EventOf<T>> } = {
+  start: {
+    from: ["setup"],
+    to: (s) => ({ ...s, phase: "debating", queue: [...OPENING], tensionCount: 0, epoch: s.epoch + 1 }),
+  },
+  speaker_done: {
+    from: ["debating"],
+    when: (s, e) => s.queue[0] === e.speaker,
+    to: (s) => {
       const queue = s.queue.slice(1);
-      return {
-        ...s,
-        queue,
-        tensionCount: s.tensionCount + 1,
-        phase: queue.length === 0 ? "awaiting_user" : "debating",
-      };
-    }
+      return { ...s, queue, tensionCount: s.tensionCount + 1, phase: queue.length === 0 ? "awaiting_user" : "debating" };
+    },
+  },
+  user_message: { from: ["debating", "awaiting_user"], to: newRound },
+  user_pass: { from: ["awaiting_user"], to: newRound },
+  interrupt: { from: ["debating"], to: (s) => ({ ...s, phase: "awaiting_user", queue: [], epoch: s.epoch + 1 }) },
+  end: { from: ["debating", "awaiting_user"], to: (s) => ({ ...s, phase: "debrief", queue: [], epoch: s.epoch + 1 }) },
+};
 
-    case "user_message":
-    case "user_pass": {
-      const allowed = e.type === "user_message" ? s.phase === "debating" || s.phase === "awaiting_user" : s.phase === "awaiting_user";
-      if (!allowed) return s;
-      const order = RESPONSE_ORDERS[s.rounds % RESPONSE_ORDERS.length] ?? OPENING;
-      return {
-        ...s,
-        phase: "debating",
-        queue: [...order],
-        tensionCount: 0,
-        rounds: s.rounds + 1,
-        epoch: s.epoch + 1,
-      };
-    }
-
-    case "interrupt":
-      if (s.phase !== "debating") return s;
-      return { ...s, phase: "awaiting_user", queue: [], epoch: s.epoch + 1 };
-
-    case "end":
-      if (s.phase !== "debating" && s.phase !== "awaiting_user") return s;
-      return { ...s, phase: "debrief", queue: [], epoch: s.epoch + 1 };
-  }
+/** The next state, or the same object when the event doesn't apply (callers compare by identity). */
+export function reduce(s: ModeratorState, e: ModeratorEvent): ModeratorState {
+  const t = TRANSITIONS[e.type] as Transition<ModeratorEvent>;
+  return t.from.includes(s.phase) && (t.when?.(s, e) ?? true) ? t.to(s, e) : s;
 }
 
-export function nextSpeaker(s: ModeratorState): SpeakerRole | null {
-  return s.phase === "debating" ? (s.queue[0] ?? null) : null;
-}
+export const nextSpeaker = (s: ModeratorState): SpeakerRole | null => (s.phase === "debating" ? (s.queue[0] ?? null) : null);
+
+/** While the meeting runs you can speak, ask for hints and end it. */
+export const isOpen = (phase: Phase): boolean => phase === "debating" || phase === "awaiting_user";
 
 const PAUSE_LINES = [
   "Let's pause. You've heard both positions. Where is this design weakest?",

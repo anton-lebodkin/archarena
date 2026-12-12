@@ -30,22 +30,20 @@ export interface LimitsEnv {
   MEETING_MAX_ROUNDS?: string;
 }
 
-export function limitsFrom(env: LimitsEnv): Limits {
-  const positive = (raw: string | undefined, fallback: number) => {
-    const n = Number(raw);
-    return Number.isFinite(n) && n > 0 ? n : fallback;
-  };
-  return {
-    meetingsPerDay: positive(env.DAILY_MEETING_LIMIT, DEFAULT_LIMITS.meetingsPerDay),
-    dailyNeuronCap: positive(env.DAILY_NEURON_CAP, DEFAULT_LIMITS.dailyNeuronCap),
-    meetingNeuronCap: positive(env.MEETING_NEURON_CAP, DEFAULT_LIMITS.meetingNeuronCap),
-    maxRounds: positive(env.MEETING_MAX_ROUNDS, DEFAULT_LIMITS.maxRounds),
-  };
-}
+/** A var that isn't a positive number falls back to the default. */
+const positiveOr = (fallback: number, raw: string | undefined): number => {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
 
-export function utcDay(now: number): string {
-  return new Date(now).toISOString().slice(0, 10);
-}
+export const limitsFrom = (env: LimitsEnv): Limits => ({
+  meetingsPerDay: positiveOr(DEFAULT_LIMITS.meetingsPerDay, env.DAILY_MEETING_LIMIT),
+  dailyNeuronCap: positiveOr(DEFAULT_LIMITS.dailyNeuronCap, env.DAILY_NEURON_CAP),
+  meetingNeuronCap: positiveOr(DEFAULT_LIMITS.meetingNeuronCap, env.MEETING_NEURON_CAP),
+  maxRounds: positiveOr(DEFAULT_LIMITS.maxRounds, env.MEETING_MAX_ROUNDS),
+});
+
+export const utcDay = (now: number): string => new Date(now).toISOString().slice(0, 10);
 
 export function nextUtcMidnight(now: number): number {
   const d = new Date(now);

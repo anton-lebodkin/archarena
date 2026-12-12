@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { nextUtcMidnight, utcDay, type Limits } from "./limits";
 import type { QuotaStatus } from "./schemas";
+import { rows } from "./sql";
 
 export type Reservation = { ok: true; quota: QuotaStatus } | { ok: false; reason: "meetings" | "exhausted"; quota: QuotaStatus };
 
@@ -14,15 +15,17 @@ const KEEP_DAYS = 7;
  * calls travel over an open WebSocket, so only the meeting itself sees them.
  */
 export class DailyBudget extends DurableObject<Env> {
+  private readonly sql = rows(this.ctx.storage.sql);
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS days (
+    this.sql(`CREATE TABLE IF NOT EXISTS days (
       day TEXT PRIMARY KEY,
       meetings INTEGER NOT NULL DEFAULT 0,
       neurons REAL NOT NULL DEFAULT 0,
       exhausted INTEGER NOT NULL DEFAULT 0
     )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS reservations (meeting_id TEXT PRIMARY KEY, day TEXT NOT NULL)`);
+    this.sql(`CREATE TABLE IF NOT EXISTS reservations (meeting_id TEXT PRIMARY KEY, day TEXT NOT NULL)`);
   }
 
   status(limits: Limits): QuotaStatus {
@@ -70,16 +73,13 @@ export class DailyBudget extends DurableObject<Env> {
   }
 
   private read(limits: Limits, now: number): QuotaStatus {
-    const row = this.sql<{ meetings: number; neurons: number; exhausted: number }>(
-      `SELECT meetings, neurons, exhausted FROM days WHERE day = ?`,
-      utcDay(now),
-    )[0];
-    const used = row?.meetings ?? 0;
+    const { meetings = 0, neurons = 0, exhausted = 0 } =
+      this.sql<{ meetings: number; neurons: number; exhausted: number }>(`SELECT meetings, neurons, exhausted FROM days WHERE day = ?`, utcDay(now))[0] ?? {};
     return {
       meetingsPerDay: limits.meetingsPerDay,
-      meetingsUsed: used,
-      meetingsLeft: Math.max(0, limits.meetingsPerDay - used),
-      exhausted: (row?.exhausted ?? 0) === 1 || (row?.neurons ?? 0) >= limits.dailyNeuronCap,
+      meetingsUsed: meetings,
+      meetingsLeft: Math.max(0, limits.meetingsPerDay - meetings),
+      exhausted: exhausted === 1 || neurons >= limits.dailyNeuronCap,
       resetsAt: nextUtcMidnight(now),
     };
   }
@@ -94,7 +94,4 @@ export class DailyBudget extends DurableObject<Env> {
     this.sql(`DELETE FROM reservations WHERE day < ?`, utcDay(now));
   }
 
-  private sql<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]): T[] {
-    return this.ctx.storage.sql.exec<T>(query, ...bindings).toArray();
-  }
 }
