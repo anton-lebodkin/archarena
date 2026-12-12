@@ -35,7 +35,7 @@ export function useMeeting(meetingId: string) {
     if (list.length === 0) return;
     setNotices((prev) => [...prev, ...list]);
     setAnnouncement(list.map((n) => n.text).join(". "));
-    for (const n of list) setTimeout(() => setNotices((prev) => prev.filter((x) => x.id !== n.id)), NOTICE_MS);
+    list.forEach((n) => setTimeout(() => setNotices((prev) => prev.filter((x) => x.id !== n.id)), NOTICE_MS));
   }, []);
 
   const agent = useAgent<MeetingRoomAgent, PublicMeetingState>({

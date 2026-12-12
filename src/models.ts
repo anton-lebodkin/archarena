@@ -33,6 +33,8 @@ const LLAMA_33 = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const GLM_47_FLASH = "@cf/zai-org/glm-4.7-flash";
 const GPT_OSS_120B = "@cf/openai/gpt-oss-120b";
 
+const LOW_REASONING: Pick<ModelChoice, "options"> = { options: { reasoningEffort: "low" } };
+
 /**
  * Which model plays which role. This is the one place to change it. Moving a
  * role to an outside provider is a matter of changing `id` to its AI Gateway
@@ -49,50 +51,18 @@ export const MODELS: Record<Role, ModelChoice> = {
   scenario: { id: LLAMA_33, mode: "json", maxOutputTokens: 2000, temperature: 0.8, timeoutMs: 60_000, maxRetries: 1 },
   // Speakers regenerate on their own (see produceTurn), so the SDK doesn't retry them too.
   speaker: { id: LLAMA_33, mode: "json", maxOutputTokens: 400, temperature: 0.9, timeoutMs: 30_000, maxRetries: 0 },
-  guard: {
-    id: GLM_47_FLASH,
-    mode: "text",
-    maxOutputTokens: 24,
-    temperature: 0,
-    timeoutMs: 15_000,
-    maxRetries: 0,
-    options: { reasoningEffort: null },
-  },
+  guard: { id: GLM_47_FLASH, mode: "text", maxOutputTokens: 24, temperature: 0, timeoutMs: 15_000, maxRetries: 0, options: { reasoningEffort: null } },
   // The judge and debrief return lists, which JSON mode leaves empty (see CallMode).
   // gpt-oss-120b judges: on eval/judge.eval.ts it made 1 false credit on 10
   // near-miss messages where Llama 3.3 made 3-4, at the same cost per call.
   // maxOutputTokens covers its reasoning as well as the JSON.
-  judge: {
-    id: GPT_OSS_120B,
-    mode: "prompted",
-    maxOutputTokens: 3000,
-    temperature: 0,
-    timeoutMs: 45_000,
-    maxRetries: 1,
-    options: { reasoningEffort: "low" },
-  },
+  judge: { id: GPT_OSS_120B, mode: "prompted", maxOutputTokens: 3000, temperature: 0, timeoutMs: 45_000, maxRetries: 1, ...LOW_REASONING },
   debrief: { id: LLAMA_33, mode: "prompted", maxOutputTokens: 1600, temperature: 0.3, timeoutMs: 60_000, maxRetries: 1 },
   // Hints must steer without naming the answer, a negative constraint gpt-oss keeps better than Llama.
   // The caller retries a hint that gives too much away, so the SDK doesn't retry too.
-  hint: {
-    id: GPT_OSS_120B,
-    mode: "prompted",
-    maxOutputTokens: 1500,
-    temperature: 0.5,
-    timeoutMs: 30_000,
-    maxRetries: 0,
-    options: { reasoningEffort: "low" },
-  },
+  hint: { id: GPT_OSS_120B, mode: "prompted", maxOutputTokens: 1500, temperature: 0.5, timeoutMs: 30_000, maxRetries: 0, ...LOW_REASONING },
   // The write-up of a found blind spot: the longest prose in the app, so it gets the stronger writer.
-  note: {
-    id: GPT_OSS_120B,
-    mode: "prompted",
-    maxOutputTokens: 3000,
-    temperature: 0.4,
-    timeoutMs: 60_000,
-    maxRetries: 1,
-    options: { reasoningEffort: "low" },
-  },
+  note: { id: GPT_OSS_120B, mode: "prompted", maxOutputTokens: 3000, temperature: 0.4, timeoutMs: 60_000, maxRetries: 1, ...LOW_REASONING },
 };
 
 /** Neurons per million tokens [input, output], from each model's published price ($0.011 per 1,000 neurons). */
@@ -104,9 +74,8 @@ const NEURONS_PER_MILLION: Record<string, [number, number]> = {
 };
 
 export function estimateNeurons(model: string, inputTokens: number, outputTokens: number): number {
-  const rate = NEURONS_PER_MILLION[model];
-  if (!rate) return 0;
-  return (inputTokens / 1e6) * rate[0] + (outputTokens / 1e6) * rate[1];
+  const [input, output] = NEURONS_PER_MILLION[model] ?? [0, 0];
+  return (inputTokens * input + outputTokens * output) / 1e6;
 }
 
 export interface Usage {
@@ -166,13 +135,12 @@ export function createModelClient(env: ModelEnv, opts: ModelClientOptions = {}):
   return createWorkersAIClient(env, opts.models ?? MODELS, opts);
 }
 
-function toUsage(u: { inputTokens?: number | undefined; outputTokens?: number | undefined } | undefined): Usage {
-  return { inputTokens: u?.inputTokens ?? 0, outputTokens: u?.outputTokens ?? 0 };
-}
+const toUsage = (u: { inputTokens?: number | undefined; outputTokens?: number | undefined } | undefined): Usage => ({
+  inputTokens: u?.inputTokens ?? 0,
+  outputTokens: u?.outputTokens ?? 0,
+});
 
-function addUsage(a: Usage, b: Usage): Usage {
-  return { inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens };
-}
+const addUsage = (a: Usage, b: Usage): Usage => ({ inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens });
 
 const NO_USAGE: Usage = { inputTokens: 0, outputTokens: 0 };
 
@@ -197,53 +165,22 @@ export function isOutputProblem(err: unknown): boolean {
 function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>, opts: ModelClientOptions): ModelClient {
   // Every call goes through AI Gateway: free logs, caching and rate limits.
   const ai = createAI({ binding: env.AI, gateway: { id: env.AI_GATEWAY_ID || "default" } });
-  const modelFor = (choice: ModelChoice) =>
-    ai.languageModel(choice.id, {
+
+  /** What every request for a role shares: the model, its limits, its timeout joined with the caller's abort signal. */
+  const settings = (choice: ModelChoice, req: ModelRequest) => ({
+    model: ai.languageModel(choice.id, {
       ...choice.options,
       // Same-meeting requests go to the same replica for prompt-cache hits (Workers AI only).
       ...(opts.sessionAffinity && choice.id.startsWith("@cf/") ? { sessionAffinity: opts.sessionAffinity } : {}),
-    });
-  const signalFor = (choice: ModelChoice, req: ModelRequest) => {
-    const timeout = AbortSignal.timeout(choice.timeoutMs);
-    return req.abortSignal ? AbortSignal.any([req.abortSignal, timeout]) : timeout;
-  };
-  const report = async (role: Role, choice: ModelChoice, usage: Usage) => {
-    await opts.onUsage?.({ role, model: choice.id, ...usage, neurons: estimateNeurons(choice.id, usage.inputTokens, usage.outputTokens) });
-  };
+    }),
+    maxOutputTokens: choice.maxOutputTokens,
+    temperature: choice.temperature,
+    abortSignal: req.abortSignal ? AbortSignal.any([req.abortSignal, AbortSignal.timeout(choice.timeoutMs)]) : AbortSignal.timeout(choice.timeoutMs),
+    maxRetries: choice.maxRetries,
+  });
 
-  async function plain(role: Role, choice: ModelChoice, req: ModelRequest, system: string, prompt: string) {
-    const r = await generateText({
-      model: modelFor(choice),
-      system,
-      prompt,
-      maxOutputTokens: choice.maxOutputTokens,
-      temperature: choice.temperature,
-      abortSignal: signalFor(choice, req),
-      maxRetries: choice.maxRetries,
-    });
-    const usage = toUsage(r.totalUsage);
-    await report(role, choice, usage);
-    return { text: r.text, usage };
-  }
-
-  async function prompted<T>(role: Role, choice: ModelChoice, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }) {
-    const system = `${req.system}\n\nRespond with ONE JSON object and nothing else. Shape:\n${req.shapeHint}`;
-    const first = await plain(role, choice, req, system, req.prompt);
-    const parsed = tryParse(schema, first.text);
-    if (parsed.ok) return { value: parsed.value, usage: first.usage };
-    // One repair attempt, telling the model exactly what was wrong.
-    const repair = await plain(
-      role,
-      choice,
-      req,
-      system,
-      `${req.prompt}\n\nYour previous reply was not valid: ${parsed.error}\nPrevious reply:\n${first.text.slice(0, 2000)}\n\nReturn the corrected JSON object only.`,
-    );
-    const usage = addUsage(first.usage, repair.usage);
-    const second = tryParse(schema, repair.text);
-    if (second.ok) return { value: second.value, usage };
-    throw new ModelOutputError(`Model returned invalid JSON twice: ${second.error}`, usage);
-  }
+  const report = async (role: Role, choice: ModelChoice, usage: Usage) =>
+    opts.onUsage?.({ role, model: choice.id, ...usage, neurons: estimateNeurons(choice.id, usage.inputTokens, usage.outputTokens) });
 
   const result = <T>(choice: ModelChoice, value: T, usage: Usage): CallResult<T> => ({
     value,
@@ -252,42 +189,58 @@ function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>,
     neurons: estimateNeurons(choice.id, usage.inputTokens, usage.outputTokens),
   });
 
+  async function plain(role: Role, choice: ModelChoice, req: ModelRequest, system: string, prompt: string) {
+    const r = await generateText({ ...settings(choice, req), system, prompt });
+    const usage = toUsage(r.totalUsage);
+    await report(role, choice, usage);
+    return { text: r.text, usage };
+  }
+
+  /**
+   * JSON mode. Output that fails the schema resolves to what the request cost
+   * (already reported), so the caller can fall back and still count it; anything else throws.
+   */
+  async function jsonMode<T>(role: Role, choice: ModelChoice, schema: z.ZodType<T>, req: ModelRequest): Promise<CallResult<T> | { spent: Usage }> {
+    try {
+      const r = await generateText({ ...settings(choice, req), system: req.system, prompt: req.prompt, output: Output.object({ schema }) });
+      const usage = toUsage(r.totalUsage);
+      await report(role, choice, usage);
+      const parsed = schema.safeParse(r.output);
+      return parsed.success ? result(choice, parsed.data, usage) : { spent: usage };
+    } catch (err) {
+      // Only bad output is worth a second try as prompted JSON; a failed request, a timeout
+      // or an exhausted allowance would just fail again and cost more.
+      if (!isOutputProblem(err)) throw err;
+      const spent = NoObjectGeneratedError.isInstance(err) && err.usage ? toUsage(err.usage) : NO_USAGE;
+      if (spent !== NO_USAGE) await report(role, choice, spent);
+      return { spent };
+    }
+  }
+
+  /** Ask for JSON in the prompt, validate it, and give the model one repair attempt that says what was wrong. */
+  async function prompted<T>(role: Role, choice: ModelChoice, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }, spent: Usage) {
+    const system = `${req.system}\n\nRespond with ONE JSON object and nothing else. Shape:\n${req.shapeHint}`;
+    const first = await plain(role, choice, req, system, req.prompt);
+    const parsed = tryParse(schema, first.text);
+    if (parsed.ok) return result(choice, parsed.value, addUsage(spent, first.usage));
+    const repair = await plain(
+      role,
+      choice,
+      req,
+      system,
+      `${req.prompt}\n\nYour previous reply was not valid: ${parsed.error}\nPrevious reply:\n${first.text.slice(0, 2000)}\n\nReturn the corrected JSON object only.`,
+    );
+    const usage = addUsage(addUsage(spent, first.usage), repair.usage);
+    const second = tryParse(schema, repair.text);
+    if (second.ok) return result(choice, second.value, usage);
+    throw new ModelOutputError(`Model returned invalid JSON twice: ${second.error}`, usage);
+  }
+
   return {
     async structured<T>(role: Role, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }) {
       const choice = models[role];
-      let spent = NO_USAGE;
-      if (choice.mode === "json") {
-        try {
-          const r = await generateText({
-            model: modelFor(choice),
-            system: req.system,
-            prompt: req.prompt,
-            output: Output.object({ schema }),
-            maxOutputTokens: choice.maxOutputTokens,
-            temperature: choice.temperature,
-            abortSignal: signalFor(choice, req),
-            maxRetries: choice.maxRetries,
-          });
-          const usage = toUsage(r.totalUsage);
-          await report(role, choice, usage);
-          return result(choice, schema.parse(r.output), usage);
-        } catch (err) {
-          // Only bad output is worth a second try as prompted JSON; a failed request, a timeout
-          // or an exhausted allowance would just fail again and cost more.
-          if (!isOutputProblem(err)) throw err;
-          if (NoObjectGeneratedError.isInstance(err) && err.usage) {
-            spent = toUsage(err.usage);
-            await report(role, choice, spent);
-          }
-        }
-      }
-      try {
-        const r = await prompted(role, choice, schema, req);
-        return result(choice, r.value, addUsage(spent, r.usage));
-      } catch (err) {
-        if (err instanceof ModelOutputError) throw new ModelOutputError(err.message, addUsage(spent, err.usage));
-        throw err;
-      }
+      const json = choice.mode === "json" ? await jsonMode(role, choice, schema, req) : { spent: NO_USAGE };
+      return "spent" in json ? prompted(role, choice, schema, req, json.spent) : json;
     },
 
     async text(role: Role, req: ModelRequest) {

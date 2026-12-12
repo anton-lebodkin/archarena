@@ -1,41 +1,35 @@
 // Pure helpers behind the meeting view, kept apart from React so they can be unit-tested.
+import { isOpen } from "../moderator";
 import { ServerEventSchema, SPEAKER_LABELS, type PublicMeetingState, type PublicMessage, type ServerEvent } from "../schemas";
 
 /** Meeting URLs are /m/<16 lowercase hex characters>, the same ids the server accepts. */
 const MEETING_PATH = /^\/m\/([a-f0-9]{16})\/?$/;
 
-export function meetingIdFromPath(pathname: string): string | null {
-  return MEETING_PATH.exec(pathname)?.[1] ?? null;
-}
+export const meetingIdFromPath = (pathname: string): string | null => MEETING_PATH.exec(pathname)?.[1] ?? null;
 
-export function newMeetingId(): string {
-  return crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-}
+export const newMeetingId = (): string => crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+
+const parseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
 
 /** The agent's own frames (state sync, RPC replies) are not ours: anything that isn't a valid event is ignored. */
 export function parseServerEvent(data: unknown): ServerEvent | null {
   if (typeof data !== "string") return null;
-  let json: unknown;
-  try {
-    json = JSON.parse(data);
-  } catch {
-    return null;
-  }
-  const r = ServerEventSchema.safeParse(json);
+  const r = ServerEventSchema.safeParse(parseJson(data));
   return r.success ? r.data : null;
 }
 
-/** Merge messages by id, in transcript order. */
-export function mergeMessages(prev: PublicMessage[], incoming: PublicMessage[]): PublicMessage[] {
-  const byId = new Map(prev.map((m) => [m.id, m]));
-  for (const m of incoming) byId.set(m.id, m);
-  return [...byId.values()].sort((a, b) => a.seq - b.seq);
-}
+/** Merge messages by id, in transcript order. A message seen again replaces the earlier copy. */
+export const mergeMessages = (prev: PublicMessage[], incoming: PublicMessage[]): PublicMessage[] =>
+  [...new Map([...prev, ...incoming].map((m) => [m.id, m])).values()].sort((a, b) => a.seq - b.seq);
 
 /** Drop a finished reveal from the queue. Normally it's the head; a stale id is removed wherever it is. */
-export function finishReveal(queue: string[], id: string): string[] {
-  return queue[0] === id ? queue.slice(1) : queue.filter((x) => x !== id);
-}
+export const finishReveal = (queue: string[], id: string): string[] => (queue[0] === id ? queue.slice(1) : queue.filter((x) => x !== id));
 
 /** Messages to render: everything except live turns still waiting behind the one being typed out. */
 export function visibleMessages(messages: PublicMessage[], queue: string[]): PublicMessage[] {
@@ -46,9 +40,8 @@ export function visibleMessages(messages: PublicMessage[], queue: string[]): Pub
 /** How close to the bottom (in px) still counts as "reading the latest", so new text keeps the view pinned. */
 export const STICK_THRESHOLD_PX = 80;
 
-export function isNearBottom(el: { scrollTop: number; clientHeight: number; scrollHeight: number }): boolean {
-  return el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_THRESHOLD_PX;
-}
+export const isNearBottom = (el: { scrollTop: number; clientHeight: number; scrollHeight: number }): boolean =>
+  el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_THRESHOLD_PX;
 
 export interface Notice {
   id: string;
@@ -93,11 +86,10 @@ export function timelineSteps(text: string): string[] | null {
 /** How many hints are left, and whether one can be asked for now. */
 export function hintStatus(state: PublicMeetingState): { left: number; available: boolean } {
   const left = Math.max(0, state.maxHints - state.hintsUsed);
-  const open = state.phase === "debating" || state.phase === "awaiting_user";
-  return { left, available: open && !state.hinting && left > 0 };
+  return { left, available: isOpen(state.phase) && !state.hinting && left > 0 };
 }
 
-const PHASE_TITLES: Record<PublicMeetingState["phase"], string> = {
+export const PHASE_LABELS: Record<PublicMeetingState["phase"], string> = {
   setup: "New meeting",
   debating: "Debating",
   awaiting_user: "Your turn",
@@ -108,5 +100,5 @@ const PHASE_TITLES: Record<PublicMeetingState["phase"], string> = {
 export function documentTitle(state: PublicMeetingState): string {
   if (state.phase === "setup") return state.preparing ? "Preparing… · ArchArena" : "ArchArena";
   const prefix = state.phase === "awaiting_user" ? "● " : "";
-  return `${prefix}${PHASE_TITLES[state.phase]} · ${state.title ?? "Meeting"} · ArchArena`;
+  return `${prefix}${PHASE_LABELS[state.phase]} · ${state.title ?? "Meeting"} · ArchArena`;
 }

@@ -1,4 +1,5 @@
 import type { PublicNote } from "../../schemas";
+import { plural } from "../../text";
 import { timelineSteps } from "../feed";
 
 /** Where a found blind spot's write-up lives on the page, so the Decision Board can jump to it. */
@@ -28,7 +29,7 @@ export function NoteCard({
         ) : (
           <>
             <span className="note-kicker">
-              Blind spot found{hints > 0 ? ` · after ${hints} hint${hints === 1 ? "" : "s"}` : ""}
+              Blind spot found{hints > 0 ? ` · after ${plural(hints, "hint")}` : ""}
             </span>
             <span className="note-title">{note.concept}</span>
           </>

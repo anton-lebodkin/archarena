@@ -287,6 +287,13 @@ export const MessageInputSchema = z
   .min(1, "Write something first.")
   .max(2000, "Keep it under 2,000 characters.");
 
+/** Parses a callable's argument; the message of the first problem goes back to the browser. */
+export function parseInput<T>(schema: z.ZodType<T>, value: unknown): T {
+  const r = schema.safeParse(value);
+  if (!r.success) throw new Error(r.error.issues[0]?.message ?? "That input isn't valid.");
+  return r.data;
+}
+
 export const TOPIC_PRESETS = [
   "Real-time video view counter",
   "Distributed rate limiter",
