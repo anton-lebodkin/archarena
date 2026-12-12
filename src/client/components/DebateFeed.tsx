@@ -1,17 +1,17 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import { SPEAKER_LABELS, type PublicMessage, type Speaker, type SpeakerRole, type UncoveredSpot } from "../../schemas";
+import { prefersReducedMotion } from "../dom";
 import { isNearBottom, visibleMessages } from "../feed";
 import { NoteCard } from "./NoteCard";
 
-const INITIALS: Record<Speaker, string> = {
-  pragmatist: "P",
-  overengineer: "OE",
-  sre: "SRE",
-  moderator: "M",
-  user: "You",
-};
+/** Who a bubble belongs to: a speaker, or the moderator's hint. */
+type Who = Speaker | "hint";
 
-export function Avatar({ speaker }: { speaker: Speaker }) {
+const INITIALS: Record<Who, string> = { pragmatist: "P", overengineer: "OE", sre: "SRE", moderator: "M", user: "You", hint: "💡" };
+
+const nameOf = (who: Who): string => (who === "hint" ? "Hint" : SPEAKER_LABELS[who]);
+
+export function Avatar({ speaker }: { speaker: Who }) {
   return (
     <span className={`avatar av-${speaker}`} aria-hidden>
       {INITIALS[speaker]}
@@ -19,9 +19,21 @@ export function Avatar({ speaker }: { speaker: Speaker }) {
   );
 }
 
-const CHARS_PER_SECOND = 110;
+/** The frame every bubble shares: avatar, name line, body. A hint is styled as the moderator's. */
+function BubbleFrame({ who, busy, thinking = false, name, children }: { who: Who; busy: boolean; thinking?: boolean; name: ReactNode; children: ReactNode }) {
+  const look = who === "hint" ? "b-moderator b-hint" : `b-${who}`;
+  return (
+    <article className={`bubble ${look}${thinking ? " thinking" : ""}`} aria-busy={busy}>
+      <Avatar speaker={who} />
+      <div className="bubble-body">
+        <div className="bubble-name">{name}</div>
+        {children}
+      </div>
+    </article>
+  );
+}
 
-const prefersReducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+const CHARS_PER_SECOND = 110;
 
 /** Reveals text gradually, then reports that it's done. With reduced motion it shows the text at once. */
 function useTypewriter(full: string, animate: boolean, onDone: () => void): string {
@@ -34,13 +46,9 @@ function useTypewriter(full: string, animate: boolean, onDone: () => void): stri
   });
 
   useEffect(() => {
-    if (!animate) {
+    if (!animate || prefersReducedMotion()) {
       setCount(full.length);
-      return;
-    }
-    if (prefersReducedMotion()) {
-      setCount(full.length);
-      done();
+      if (animate) done();
       return;
     }
     const started = performance.now();
@@ -59,37 +67,28 @@ function useTypewriter(full: string, animate: boolean, onDone: () => void): stri
 }
 
 function Bubble({ message, animate, onDone }: { message: PublicMessage; animate: boolean; onDone: () => void }) {
+  // `attack` only exists in meetings from before reactions replaced it.
   const full = message.attack ? `${message.content}\n${message.attack}` : message.content;
   const shown = useTypewriter(full, animate, onDone);
-  const [content, attack] = message.attack
-    ? [shown.slice(0, message.content.length), shown.slice(message.content.length + 1)]
-    : [shown, ""];
-
-  const hint = message.kind === "hint";
+  const content = shown.slice(0, message.content.length);
+  const attack = message.attack ? shown.slice(message.content.length + 1) : "";
   const replyTo = message.replyTo && message.replyTo !== "moderator" ? message.replyTo : null;
+  const who: Who = message.kind === "hint" ? "hint" : message.speaker;
+
   return (
-    <article className={`bubble b-${message.speaker}${hint ? " b-hint" : ""}`} aria-busy={animate && shown.length < full.length}>
-      {hint ? (
-        <span className="avatar av-hint" aria-hidden>
-          💡
-        </span>
-      ) : (
-        <Avatar speaker={message.speaker} />
-      )}
-      <div className="bubble-body">
-        <div className="bubble-name">
-          {hint ? "Hint" : SPEAKER_LABELS[message.speaker]}
-          {replyTo && (
-            <span className="reply-to">
-              {" "}
-              ↩ to {replyTo === "user" ? "you" : SPEAKER_LABELS[replyTo]}
-            </span>
-          )}
-        </div>
-        <p className="bubble-text">{content}</p>
-        {attack && <p className="bubble-attack">↳ {attack}</p>}
-      </div>
-    </article>
+    <BubbleFrame
+      who={who}
+      busy={animate && shown.length < full.length}
+      name={
+        <>
+          {nameOf(who)}
+          {replyTo && <span className="reply-to"> ↩ to {replyTo === "user" ? "you" : SPEAKER_LABELS[replyTo]}</span>}
+        </>
+      }
+    >
+      <p className="bubble-text">{content}</p>
+      {attack && <p className="bubble-attack">↳ {attack}</p>}
+    </BubbleFrame>
   );
 }
 
@@ -105,23 +104,13 @@ function Note({ message, animate, onDone, hints }: { message: PublicMessage; ani
 /** "Someone is working on it" bubble: a speaker thinking, or the moderator writing a hint. */
 function Thinking({ who, label }: { who: SpeakerRole | "hint"; label: string }) {
   return (
-    <article className={`bubble ${who === "hint" ? "b-moderator b-hint" : `b-${who}`} thinking`} aria-busy="true">
-      {who === "hint" ? (
-        <span className="avatar av-hint" aria-hidden>
-          💡
-        </span>
-      ) : (
-        <Avatar speaker={who} />
-      )}
-      <div className="bubble-body">
-        <div className="bubble-name">{who === "hint" ? "Hint" : SPEAKER_LABELS[who]}</div>
-        <p className="bubble-text dots" aria-label={label}>
-          <span />
-          <span />
-          <span />
-        </p>
-      </div>
-    </article>
+    <BubbleFrame who={who} busy thinking name={nameOf(who)}>
+      <p className="bubble-text dots" aria-label={label}>
+        <span />
+        <span />
+        <span />
+      </p>
+    </BubbleFrame>
   );
 }
 

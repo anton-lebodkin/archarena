@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { TURNS_PER_ROUND } from "../../moderator";
 import type { PublicMeetingState } from "../../schemas";
+import { plural } from "../../text";
+import { prefersReducedMotion } from "../dom";
 import { noteAnchor } from "./NoteCard";
 
 /** Scroll a found blind spot's write-up into view, if it's on the page. */
@@ -8,7 +10,7 @@ function showNote(spotId: string) {
   const el = document.getElementById(noteAnchor(spotId));
   if (!el) return;
   if (el instanceof HTMLDetailsElement) el.open = true;
-  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+  el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
 }
 
 /**
@@ -25,7 +27,7 @@ export function DecisionBoard({ state }: { state: PublicMeetingState }) {
     <aside className={`board ${open ? "open" : ""}`} aria-label="Decision Board">
       <button className="board-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <span>
-          {found} of {state.blindSpotTotal} blind spots · {state.decisions.length} decision{state.decisions.length === 1 ? "" : "s"}
+          {found} of {state.blindSpotTotal} blind spots · {plural(state.decisions.length, "decision")}
         </span>
         <span aria-hidden>{open ? "▾" : "▴"}</span>
       </button>
@@ -46,7 +48,7 @@ export function DecisionBoard({ state }: { state: PublicMeetingState }) {
             <li key={s.id}>
               <button className="spot found" onClick={() => showNote(s.id)} title="Read the write-up">
                 <span>✓ {s.concept}</span>
-                {(s.hints ?? 0) > 0 && <span className="spot-hints">{s.hints} hint{s.hints === 1 ? "" : "s"}</span>}
+                {(s.hints ?? 0) > 0 && <span className="spot-hints">{plural(s.hints ?? 0, "hint")}</span>}
               </button>
             </li>
           ))}

@@ -7,6 +7,7 @@ import {
   type Speaker,
   type SpeakerRole,
 } from "./schemas";
+import { plural } from "./text";
 
 /**
  * Prompts for every model role. Speakers only ever receive the public brief
@@ -29,21 +30,17 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
  */
 export const PROMPT_LABELS: Record<Speaker, string> = { ...SPEAKER_LABELS, user: "Trainee" };
 
-export function formatTranscript(lines: TranscriptLine[], maxChars = 400): string {
-  if (lines.length === 0) return "(nothing said yet)";
-  return lines
-    .map((l) => `${PROMPT_LABELS[l.speaker]}: ${clip(l.attack ? `${l.content} ${l.attack}` : l.content, maxChars)}`)
-    .join("\n");
-}
+/** A bulleted list, or `empty` when there's nothing to list. */
+const listOr = <T>(items: T[], line: (item: T) => string, empty: string): string =>
+  items.length === 0 ? empty : items.map(line).join("\n");
 
-function formatDecisions(decisions: Decision[]): string {
-  if (decisions.length === 0) return "(none yet)";
-  return decisions.map((d) => `- ${d.summary} (trade-off: ${d.tradeOffAcknowledged})`).join("\n");
-}
+export const formatTranscript = (lines: TranscriptLine[], maxChars = 400): string =>
+  listOr(lines, (l) => `${PROMPT_LABELS[l.speaker]}: ${clip(l.attack ? `${l.content} ${l.attack}` : l.content, maxChars)}`, "(nothing said yet)");
 
-function formatBlindSpots(spots: BlindSpot[]): string {
-  return spots.map((s) => `- ${s.id}: ${s.concept}. ${s.description}`).join("\n");
-}
+const formatDecisions = (decisions: Decision[]): string =>
+  listOr(decisions, (d) => `- ${d.summary} (trade-off: ${d.tradeOffAcknowledged})`, "(none yet)");
+
+const formatBlindSpots = (spots: BlindSpot[]): string => listOr(spots, (s) => `- ${s.id}: ${s.concept}. ${s.description}`, "");
 
 // ---------------------------------------------------------------------------
 // Scenario generator
@@ -105,6 +102,12 @@ const SPEAKER_SHAPE = `{ "reaction": "string", "proposal": "string", "intentiona
 /** Why a speaker's draft was sent back. */
 export type SpeakerRetry = null | { kind: "leak" } | { kind: "repeat"; earlier: string };
 
+/** What the speaker is told about its rejected draft. */
+const retryNote = (retry: NonNullable<SpeakerRetry>): string =>
+  retry.kind === "leak"
+    ? "Your previous draft went into a topic that is off-limits in this exercise. Answer the same point from a different angle."
+    : `Your previous draft repeated what you already said ("${clip(retry.earlier, 200)}"). Say something new: concede, refine your idea, or answer with a different argument.`;
+
 export function speakerPrompt(args: {
   role: SpeakerRole;
   title: string;
@@ -138,14 +141,8 @@ Stay in character: your bias shapes what you notice and what you would trade awa
   const point = args.pointToAnswer
     ? `The point you must answer, from ${PROMPT_LABELS[args.pointToAnswer.speaker]}:\n"""${clip(args.pointToAnswer.text, 900)}"""`
     : "You are opening the meeting: leave reaction empty and make your first proposal.";
-  const earlier =
-    args.ownEarlier.length > 0 ? args.ownEarlier.map((l) => `- ${clip(l, 300)}`).join("\n") : "(you haven't spoken yet)";
-  const retry =
-    args.retry?.kind === "leak"
-      ? "\n\nYour previous draft went into a topic that is off-limits in this exercise. Answer the same point from a different angle."
-      : args.retry?.kind === "repeat"
-        ? `\n\nYour previous draft repeated what you already said ("${clip(args.retry.earlier, 200)}"). Say something new: concede, refine your idea, or answer with a different argument.`
-        : "";
+  const earlier = listOr(args.ownEarlier, (l) => `- ${clip(l, 300)}`, "(you haven't spoken yet)");
+  const retry = args.retry ? `\n\n${retryNote(args.retry)}` : "";
 
   const prompt = `Meeting so far:
 ${formatTranscript(args.transcript)}
@@ -336,7 +333,7 @@ export function debriefPrompt(args: {
   const uncovered = new Set(args.uncoveredIds);
   const status = (id: string) => {
     const n = args.hints[id] ?? 0;
-    const help = n > 0 ? ` after ${n} hint${n === 1 ? "" : "s"}` : "";
+    const help = n > 0 ? ` after ${plural(n, "hint")}` : "";
     return uncovered.has(id) ? `uncovered by trainee${help}` : `MISSED${help ? `, even${help}` : ""}`;
   };
   const system = `You are a staff engineer giving a debrief after an architecture review training session. Be specific, quote the trainee where useful, and be honest but encouraging.

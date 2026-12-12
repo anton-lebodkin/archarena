@@ -1,22 +1,35 @@
 import { Agent, callable, type Connection } from "agents";
-import type { z } from "zod";
 import type { Reservation } from "./budget";
-import { auditBlueprint, findLeakTerms, MAX_REGENERATIONS, parseGuardReply } from "./guardrail";
-import { acceptJudgeVerdict, progressScore } from "./judge";
-import { formatWait, limitsFrom, type Limits } from "./limits";
+import { retryUntil, settle, waitFor, type Settled } from "./async";
+import { auditBlueprint, guard, MAX_REGENERATIONS, type GuardVerdict } from "./guardrail";
+import { acceptJudgeVerdict } from "./judge";
+import { limitsFrom, type Limits } from "./limits";
+import {
+  addUsage,
+  budgetReason,
+  credit,
+  hiddenSpots,
+  hintProblem,
+  HINTS_PER_SPOT,
+  pickHintTarget,
+  pointToAnswer,
+  publicDebrief,
+  quotaMessage,
+  scrubNote,
+  spokenText,
+  tidyTurn,
+} from "./meeting";
 import { createModelClient, friendlyAIError, isAllowanceExhausted, isTimeout, type ModelClient, type UsageReport } from "./models";
-import { INITIAL_MODERATOR, moderatorLines, nextSpeaker, reduce, type EndReason, type ModeratorEvent, type ModeratorState } from "./moderator";
+import { isOpen, moderatorLines, nextSpeaker, reduce, type EndReason, type ModeratorEvent, type ModeratorState } from "./moderator";
 import {
   debriefPrompt,
   FALLBACK_HINTS,
-  guardPrompt,
   hintPrompt,
   judgePrompt,
   notePrompt,
   scenarioPrompt,
   speakerPrompt,
   type SpeakerRetry,
-  type TranscriptLine,
 } from "./prompts";
 import {
   BlindSpotNoteSchema,
@@ -25,35 +38,28 @@ import {
   INITIAL_PUBLIC_STATE,
   JudgeVerdictSchema,
   MessageInputSchema,
+  parseInput,
   ScenarioBlueprintSchema,
-  SPEAKER_ROLES,
   SpeakerTurnSchema,
   TopicInputSchema,
   type BlindSpot,
-  type BlindSpotNote,
-  type Debrief,
-  type MessageKind,
-  type PublicDebrief,
   type PublicMeetingState,
   type PublicMessage,
-  type PublicNote,
   type ScenarioBlueprint,
   type ServerEvent,
   type Speaker,
   type SpeakerRole,
   type SpeakerTurn,
 } from "./schemas";
-import { cleanTitle, dropSentences, limitSentences, normalize, overlap, REPEAT_THRESHOLD } from "./text";
-
-type GuardSource = "terms" | "model" | "model_unreadable";
-type GuardVerdict = { leak: boolean; ids: string[]; source: GuardSource };
+import { createStore, type NewMessage } from "./store";
+import { cleanTitle, limitSentences, overlap, REPEAT_THRESHOLD } from "./text";
 
 type TurnOutcome =
   | { kind: "turn"; turn: SpeakerTurn; replyTo: Speaker | null; attempts: number; guard: string }
   | { kind: "fallback"; attempts: number; guard: string };
 
-/** Hints per blind spot: a gentle nudge, then a pointed question. */
-const HINTS_PER_SPOT = 2;
+/** Tasks that run on the agent's durable queue, one at a time, in the order they were queued. */
+type QueuedTask = "judgeUserMessage" | "writeNote" | "generateDebrief";
 
 /**
  * How long a speaker's draft waits for the judge when it touches a blind spot
@@ -61,42 +67,14 @@ const HINTS_PER_SPOT = 2;
  */
 const JUDGE_WAIT_MS = 25_000;
 
-/** One speaker turn as it is shown and stored: the reaction, then the proposal. */
-function spokenText(turn: SpeakerTurn): string {
-  return [turn.reaction, turn.proposal].filter(Boolean).join(" ");
-}
-
-/** Cut every sentence of a write-up that touches a blind spot that's still hidden. */
-function scrubNote(note: BlindSpotNote, hidden: BlindSpot[]): Omit<PublicNote, "spotId" | "concept"> {
-  const touches = (text: string) => findLeakTerms(text, hidden).length > 0;
-  const scrub = (text: string) => dropSentences(text, touches);
-  return {
-    whatYouSpotted: scrub(note.whatYouSpotted),
-    theProblem: scrub(note.theProblem),
-    example: scrub(note.example),
-    approaches: note.approaches
-      .filter((a) => !touches(`${a.name}. ${a.howItWorks} ${a.tradeOff}`))
-      .map((a) => ({ name: a.name.trim(), howItWorks: a.howItWorks.trim(), tradeOff: a.tradeOff.trim() })),
-    inThisSystem: scrub(note.inThisSystem),
-  };
-}
-
-const abortError = () => new DOMException("Aborted", "AbortError");
-
 /** A meeting deletes itself (storage and all) this long after it was first opened. */
 const EXPIRE_AFTER_SECONDS = 7 * 24 * 60 * 60;
 
-/** Parses a callable's argument; the message of the first problem goes back to the browser. */
-function parseInput<T>(schema: z.ZodType<T>, value: unknown): T {
-  const r = schema.safeParse(value);
-  if (!r.success) throw new Error(r.error.issues[0]?.message ?? "That input isn't valid.");
-  return r.data;
-}
-
-function quotaMessage(r: Extract<Reservation, { ok: false }>): string {
-  const wait = formatWait(r.quota.resetsAt - Date.now());
-  if (r.reason === "exhausted") return `Today's free model time is used up. It resets at 00:00 UTC, in ${wait}.`;
-  return `All ${r.quota.meetingsPerDay} of today's free meetings have been used. New ones open at 00:00 UTC, in ${wait}.`;
+/** A promise's outcome, with a failure logged instead of thrown. */
+async function attempt<T>(what: string, promise: PromiseLike<T>): Promise<Settled<T>> {
+  const r = await settle(promise);
+  if (!r.ok) console.error(what, r.error);
+  return r;
 }
 
 /**
@@ -105,42 +83,39 @@ function quotaMessage(r: Extract<Reservation, { ok: false }>): string {
  * What the browser can see is only `PublicMeetingState` (synced) and what the
  * callable methods return. The blueprint, the blind spots and each turn's
  * intentional flaw live in private SQLite tables until the debrief.
+ *
+ * The rules are pure functions (`moderator.ts`, `meeting.ts`, `judge.ts`,
+ * `guardrail.ts`); every query is in `store.ts`. This class wires them to the
+ * models, the clients and the Durable Object's lifecycle.
  */
 export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
   override initialState = INITIAL_PUBLIC_STATE;
 
-  /** Cancels the speaker call in flight; interrupting aborts it. */
+  private readonly store = createStore(this.ctx.storage.sql);
+  /** Cancels the model call in flight; interrupting aborts it. */
   private inFlight: AbortController | null = null;
   private client: ModelClient | null = null;
   /** Set when the app-wide budget says to stop calling models today. */
   private dailyBudgetSpent = false;
 
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   // Lifecycle
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
 
   override async onStart() {
-    this.migrate();
-    // Fill in public fields added since this meeting was created, and the current limits.
-    this.setState({
-      ...INITIAL_PUBLIC_STATE,
-      ...this.state,
-      maxRounds: this.limits.maxRounds,
-      meetingNeuronCap: this.limits.meetingNeuronCap,
-    });
+    this.store.migrate();
+    // Fill in public fields added since this meeting was created and the current limits; a hint lost in a restart won't come.
+    this.patch({ ...INITIAL_PUBLIC_STATE, ...this.state, maxRounds: this.limits.maxRounds, meetingNeuronCap: this.limits.meetingNeuronCap, hinting: false });
     await this.scheduleExpiry();
-    await this.settleLostJudgements();
-
-    // Recover from a restart (deploy, eviction) in the middle of something.
-    if (this.state.hinting) this.patch({ hinting: false });
-    await this.settleLostNotes();
+    await this.settleLostWork();
     if (this.state.preparing) {
       this.patch({ preparing: false, error: "Preparing the meeting was interrupted. Start it again." });
       await this.releaseSlot();
     }
-    const mod = this.moderator();
-    if (mod.phase === "debating") this.runInBackground(() => this.runDebate(mod.epoch));
-    if (mod.phase === "debrief" && !this.state.debrief) this.runInBackground(() => this.generateDebrief());
+    // Pick up where a restart (deploy, eviction) left off.
+    const { phase, epoch } = this.store.moderator();
+    if (phase === "debating") this.runInBackground(() => this.runDebate(epoch));
+    if (phase === "debrief" && !this.state.debrief) this.runInBackground(() => this.generateDebrief());
   }
 
   /** Clients can read state but never write it: only the server changes the meeting. */
@@ -153,9 +128,9 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     await this.destroy();
   }
 
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   // Methods the browser calls
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
 
   @callable()
   async startMeeting(topic: unknown): Promise<{ ok: true }> {
@@ -163,18 +138,15 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     if (this.state.phase !== "setup" || this.state.preparing) throw new Error("This meeting has already started.");
     // Claim the meeting before awaiting anything, so a double click can't start it twice.
     this.patch({ preparing: true, topic: t, error: null });
-
-    let reservation: Reservation;
-    try {
-      reservation = await this.budget.reserveMeeting(this.name, this.limits);
-    } catch (err) {
-      console.error("couldn't reach the daily budget", err);
+    const reserved = await attempt<Reservation>("couldn't reach the daily budget", this.budget.reserveMeeting(this.name, this.limits));
+    const refusal = !reserved.ok
+      ? "Couldn't check today's meeting allowance. Try again in a moment."
+      : !reserved.value.ok
+        ? quotaMessage(reserved.value, Date.now())
+        : null;
+    if (refusal) {
       this.patch({ preparing: false, topic: null });
-      throw new Error("Couldn't check today's meeting allowance. Try again in a moment.");
-    }
-    if (!reservation.ok) {
-      this.patch({ preparing: false, topic: null });
-      throw new Error(quotaMessage(reservation));
+      throw new Error(refusal);
     }
     this.runInBackground(() => this.prepareMeeting(t));
     return { ok: true };
@@ -187,14 +159,11 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     const next = this.transition({ type: "user_message" });
     if (!next) throw new Error("The meeting isn't open for messages.");
     this.inFlight?.abort();
-    const msg = this.addMessage("user", t);
+    const { id } = this.addMessage("user", t);
     this.patch({ speakingNow: null, error: null, judging: true });
-    try {
-      await this.queue("judgeUserMessage", { messageId: msg.id }, { retry: { maxAttempts: 1 } });
-    } catch (err) {
-      console.error("couldn't queue the judge", err);
-      this.markJudged(msg.id, "skipped");
-      this.patch({ judging: this.pendingJudgements() > 0 });
+    if (!(await this.enqueue("judgeUserMessage", { messageId: id }))) {
+      this.store.markJudged(id, "skipped");
+      this.patch({ judging: this.store.pendingJudgements() > 0 });
     }
     this.runInBackground(() => this.runDebate(next.epoch));
     return { ok: true };
@@ -211,8 +180,7 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
 
   @callable()
   async interrupt(): Promise<{ ok: boolean }> {
-    const next = this.transition({ type: "interrupt" });
-    if (!next) return { ok: false };
+    if (!this.transition({ type: "interrupt" })) return { ok: false };
     this.inFlight?.abort();
     this.patch({ speakingNow: null });
     return { ok: true };
@@ -225,73 +193,46 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
 
   @callable()
   async requestHint(): Promise<{ ok: true }> {
-    const phase = this.moderator().phase;
-    if (phase !== "debating" && phase !== "awaiting_user") throw new Error("Hints are only available while the meeting is running.");
+    if (!isOpen(this.store.moderator().phase)) throw new Error("Hints are only available while the meeting is running.");
     if (this.state.hinting) throw new Error("A hint is already on its way.");
-    const bp = this.blueprint();
+    const bp = this.store.blueprint();
     if (!bp) throw new Error("The meeting isn't ready yet.");
-    const target = this.pickHintTarget(bp);
+    const target = pickHintTarget(this.hidden(bp), this.store.hintCounts());
     if (!target) throw new Error("You've used every hint. Keep digging, or end the meeting to see what was hidden.");
-    if (this.dailyBudgetSpent || this.state.usage.estimatedNeurons >= this.limits.meetingNeuronCap) {
-      throw new Error("There's no model time left for hints in this meeting.");
-    }
+    if (this.budgetReason()) throw new Error("There's no model time left for hints in this meeting.");
     this.patch({ hinting: true, error: null });
-    this.runInBackground(() => this.writeHint(target.spot, target.level));
+    this.runInBackground(() => this.writeHint(bp, target.spot, target.level));
     return { ok: true };
   }
 
   @callable()
   async getHistory(): Promise<PublicMessage[]> {
-    return this.sql<{
-      seq: number;
-      id: string;
-      speaker: string;
-      content: string;
-      attack: string | null;
-      ts: number;
-      kind: string;
-      reply_to: string | null;
-      data: string | null;
-    }>`SELECT seq, id, speaker, content, attack, ts, kind, reply_to, data FROM messages ORDER BY seq`.map((r) => ({
-      id: r.id,
-      seq: r.seq,
-      speaker: r.speaker as Speaker,
-      content: r.content,
-      attack: r.attack,
-      ts: r.ts,
-      kind: r.kind as MessageKind,
-      replyTo: r.reply_to as Speaker | null,
-      // A hint's data names the blind spot it points at: that stays private.
-      note: r.kind === "note" && r.data ? (JSON.parse(r.data) as PublicNote) : null,
-    }));
+    return this.store.history();
   }
 
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   // Setup: generate the hidden blueprint
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
 
   private async prepareMeeting(topic: string) {
     try {
-      let blueprint: ScenarioBlueprint | null = null;
-      let problems: string[] = [];
-      for (let attempt = 0; attempt < 2 && !blueprint; attempt++) {
-        const r = await this.models.structured("scenario", ScenarioBlueprintSchema, scenarioPrompt(topic, problems));
+      const draft = async (problems: string[] = []): Promise<ScenarioBlueprint> => {
+        const { value } = await this.models.structured("scenario", ScenarioBlueprintSchema, scenarioPrompt(topic, problems));
         // The app assigns the ids; the model's own ids are not trusted.
-        const candidate: ScenarioBlueprint = {
-          ...r.value,
-          title: cleanTitle(r.value.title) || topic,
-          targetBlindSpots: r.value.targetBlindSpots.map((s, i) => ({ ...s, id: `bs${i + 1}` })),
+        return {
+          ...value,
+          title: cleanTitle(value.title) || topic,
+          targetBlindSpots: value.targetBlindSpots.map((s, i) => ({ ...s, id: `bs${i + 1}` })),
         };
-        problems = auditBlueprint(candidate);
-        if (problems.length === 0) blueprint = candidate;
-      }
-      if (!blueprint) {
-        this.patch({ preparing: false, topic: null, error: "Couldn't write a scenario that keeps its secrets. Try again or pick another topic." });
-        await this.releaseSlot();
-        return;
-      }
+      };
+      const leaks = (bp: ScenarioBlueprint) => {
+        const problems = auditBlueprint(bp);
+        return problems.length > 0 ? problems : null;
+      };
+      const blueprint = await retryUntil(2, draft, leaks);
+      if (!blueprint) return await this.abandonSetup("Couldn't write a scenario that keeps its secrets. Try again or pick another topic.");
 
-      this.setMeta("blueprint", blueprint);
+      this.store.setMeta("blueprint", blueprint);
       const mod = this.transition({ type: "start" });
       if (!mod) return;
       this.patch({
@@ -305,67 +246,30 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
       await this.runDebate(mod.epoch);
     } catch (err) {
       console.error("prepareMeeting failed", err);
-      // A meeting that never began gives its slot back.
-      if (this.moderator().phase === "setup") {
-        this.patch({ preparing: false, topic: null, error: this.noteModelError(err) ?? "Couldn't prepare the meeting. Try again." });
-        await this.releaseSlot();
-      }
+      if (this.store.moderator().phase === "setup") await this.abandonSetup(this.noteModelError(err) ?? "Couldn't prepare the meeting. Try again.");
     }
   }
 
-  // -------------------------------------------------------------------------
+  /** A meeting that never began goes back to setup and gives its slot back. */
+  private async abandonSetup(error: string) {
+    this.patch({ preparing: false, topic: null, error });
+    await this.releaseSlot();
+  }
+
+  // ---------------------------------------------------------------------------
   // The debate loop. Every write checks the epoch first, so work started
   // before an interrupt, a new round or the end is thrown away instead of
   // published. Interrupt, a new message and ending all bump the epoch before
   // they abort the call in flight, which is how an abort is told apart from
   // a failure.
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
 
   private async runDebate(epoch: number) {
     try {
-      for (;;) {
-        const mod = this.moderator();
-        if (mod.epoch !== epoch) return;
-        const speaker = nextSpeaker(mod);
-        if (!speaker) return;
-        const over = this.budgetReason();
-        if (over) {
-          await this.finishMeeting(over);
-          return;
-        }
-
-        this.patch({ speakingNow: speaker });
-        const controller = new AbortController();
-        this.inFlight = controller;
-        let outcome: TurnOutcome;
-        try {
-          outcome = await this.produceTurn(speaker, controller.signal);
-        } finally {
-          if (this.inFlight === controller) this.inFlight = null;
-        }
-        if (this.moderator().epoch !== epoch) return;
-
-        if (outcome.kind === "turn") {
-          const msg = this.addMessage(speaker, spokenText(outcome.turn), { replyTo: outcome.replyTo });
-          this.sql`INSERT INTO turn_meta (message_id, speaker, intentional_flaw, guard_attempts, guard_result)
-            VALUES (${msg.id}, ${speaker}, ${outcome.turn.intentionalFlaw}, ${outcome.attempts}, ${outcome.guard})`;
-        } else {
-          this.addMessage("moderator", moderatorLines.fallback(speaker));
-        }
-
-        const after = this.transition({ type: "speaker_done", speaker });
-        this.patch({ speakingNow: null });
-        if (after?.phase === "awaiting_user") {
-          if (after.rounds >= this.limits.maxRounds) {
-            await this.finishMeeting("rounds");
-            return;
-          }
-          this.addMessage("moderator", moderatorLines.pause(after.rounds));
-        }
-      }
+      while (await this.takeTurn(epoch));
     } catch (err) {
       // Interrupted, a new round, or the meeting ended: nothing went wrong.
-      if (this.moderator().epoch !== epoch) return;
+      if (this.store.moderator().epoch !== epoch) return;
       console.error("debate failed", err);
       this.transition({ type: "interrupt" });
       const friendly = isTimeout(err) ? "A speaker took too long to answer." : this.noteModelError(err);
@@ -373,89 +277,92 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     }
   }
 
+  /** One speaker's turn. Resolves whether the debate goes on without you. */
+  private async takeTurn(epoch: number): Promise<boolean> {
+    const mod = this.store.moderator();
+    const speaker = mod.epoch === epoch ? nextSpeaker(mod) : null;
+    if (!speaker) return false;
+    const over = this.budgetReason();
+    if (over) {
+      await this.finishMeeting(over);
+      return false;
+    }
+
+    this.patch({ speakingNow: speaker });
+    const outcome = await this.cancellable((signal) => this.produceTurn(speaker, signal));
+    if (this.store.moderator().epoch !== epoch) return false;
+
+    if (outcome.kind === "turn") {
+      const { id } = this.addMessage(speaker, spokenText(outcome.turn), { replyTo: outcome.replyTo });
+      this.store.addTurnMeta(id, speaker, outcome.turn.intentionalFlaw, outcome.attempts, outcome.guard);
+    } else {
+      this.addMessage("moderator", moderatorLines.fallback(speaker));
+    }
+
+    const after = this.transition({ type: "speaker_done", speaker });
+    this.patch({ speakingNow: null });
+    if (after?.phase !== "awaiting_user") return true;
+    if (after.rounds >= this.limits.maxRounds) await this.finishMeeting("rounds");
+    else this.addMessage("moderator", moderatorLines.pause(after.rounds));
+    return false;
+  }
+
+  /** Runs a model call that Interrupt, a new round or the end of the meeting can cancel. */
+  private async cancellable<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    this.inFlight = controller;
+    try {
+      return await run(controller.signal);
+    } finally {
+      if (this.inFlight === controller) this.inFlight = null;
+    }
+  }
+
   /**
    * Generate one speaker turn, check it for spoilers, and regenerate if it
    * leaks. A draft that only restates the speaker's earlier proposal gets one
-   * more try too.
+   * more try too; if every later draft leaks, the repeat is still used.
    */
   private async produceTurn(speaker: SpeakerRole, signal: AbortSignal): Promise<TurnOutcome> {
-    const bp = this.blueprint();
+    const bp = this.store.blueprint();
     if (!bp) throw new Error("No blueprint");
-    const point = this.pointToAnswer();
-    const ownEarlier = this.ownLines(speaker, 4);
-    const guardLog: string[] = [];
-    let retry: SpeakerRetry = null;
-    let repeated: SpeakerTurn | null = null;
+    const point = pointToAnswer(this.store.recentLines(12));
+    const replyTo = point?.speaker ?? null;
+    const ownEarlier = this.store.ownLines(speaker, 4);
 
-    for (let attempt = 0; attempt <= MAX_REGENERATIONS; attempt++) {
-      // Speakers get the public brief, their own card and the blind spots you've already found, never the hidden ones.
+    // Speakers get the public brief, their own card and the blind spots you've already found, never the hidden ones.
+    const draft = async (retry: SpeakerRetry): Promise<SpeakerTurn> => {
       const prompt = speakerPrompt({
         role: speaker,
         title: bp.title,
         publicBrief: bp.publicBrief,
         card: bp.personaCards[speaker],
-        transcript: this.recentTranscript(12),
+        transcript: this.store.transcript(12),
         decisions: this.state.decisions,
         pointToAnswer: point,
         ownEarlier,
         acceptedConcerns: this.state.uncovered.map((u) => u.concept),
         retry,
       });
-      const r = await this.models.structured("speaker", SpeakerTurnSchema, { ...prompt, abortSignal: signal, tag: speaker });
-      const turn: SpeakerTurn = {
-        // The opener has nothing to react to, whatever the model wrote.
-        reaction: point ? limitSentences(r.value.reaction, 2) : "",
-        proposal: limitSentences(r.value.proposal, 2),
-        intentionalFlaw: r.value.intentionalFlaw.trim(),
-      };
+      const { value } = await this.models.structured("speaker", SpeakerTurnSchema, { ...prompt, abortSignal: signal, tag: speaker });
+      return tidyTurn(value, point !== null);
+    };
+
+    const attemptTurn = async (n: number, retry: SpeakerRetry, repeated: SpeakerTurn | null, log: string[]): Promise<TurnOutcome> => {
+      if (n > MAX_REGENERATIONS) {
+        const guardLog = log.join(" ");
+        return repeated ? { kind: "turn", turn: repeated, replyTo, attempts: n, guard: guardLog } : { kind: "fallback", attempts: n, guard: guardLog };
+      }
+      const turn = await draft(retry);
       const verdict = await this.checkSpoilers(spokenText(turn), bp, signal);
-      guardLog.push(verdict.leak ? `leak:${verdict.source}:${verdict.ids.join(",")}` : `clean:${verdict.source}`);
-      if (verdict.leak) {
-        retry = { kind: "leak" };
-        continue;
-      }
+      if (verdict.leak) return attemptTurn(n + 1, { kind: "leak" }, repeated, [...log, `leak:${verdict.source}:${verdict.ids.join(",")}`]);
+      const checked = [...log, `clean:${verdict.source}`];
       const earlier = repeated ? undefined : ownEarlier.find((line) => overlap(turn.proposal, line) >= REPEAT_THRESHOLD);
-      if (earlier && attempt < MAX_REGENERATIONS) {
-        guardLog.push("repeat");
-        repeated = turn;
-        retry = { kind: "repeat", earlier };
-        continue;
-      }
-      return { kind: "turn", turn, replyTo: point?.speaker ?? null, attempts: attempt + 1, guard: guardLog.join(" ") };
-    }
-    // A repeat is still better than the moderator stepping in.
-    if (repeated) return { kind: "turn", turn: repeated, replyTo: point?.speaker ?? null, attempts: MAX_REGENERATIONS + 1, guard: guardLog.join(" ") };
-    return { kind: "fallback", attempts: MAX_REGENERATIONS + 1, guard: guardLog.join(" ") };
-  }
+      if (earlier && n < MAX_REGENERATIONS) return attemptTurn(n + 1, { kind: "repeat", earlier }, turn, [...checked, "repeat"]);
+      return { kind: "turn", turn, replyTo, attempts: n + 1, guard: checked.join(" ") };
+    };
 
-  /**
-   * The point the next speaker answers. In a round you started (by writing),
-   * every speaker answers you. Otherwise it's the latest line by anyone but the
-   * moderator; null when the meeting is just opening.
-   */
-  private pointToAnswer(): { speaker: Speaker; text: string } | null {
-    const lines = this.sql<{ speaker: string; content: string }>`
-      SELECT speaker, content FROM messages WHERE kind = 'say' ORDER BY seq DESC LIMIT 12`;
-    let i = 0;
-    let latest: { speaker: Speaker; text: string } | null = null;
-    // This round: back to the last moderator line.
-    for (; i < lines.length && lines[i]!.speaker !== "moderator"; i++) {
-      const line = { speaker: lines[i]!.speaker as Speaker, text: lines[i]!.content };
-      if (line.speaker === "user") return line;
-      latest ??= line;
-    }
-    if (latest) return latest;
-    // A new round with nothing said yet ("Let them continue"): pick up the last line before the moderator spoke.
-    for (; i < lines.length; i++) {
-      if (lines[i]!.speaker !== "moderator") return { speaker: lines[i]!.speaker as Speaker, text: lines[i]!.content };
-    }
-    return null;
-  }
-
-  /** The blind spots you haven't found yet: the only ones that still need guarding. */
-  private hiddenSpots(bp: ScenarioBlueprint): BlindSpot[] {
-    const found = new Set(this.state.uncovered.map((u) => u.id));
-    return bp.targetBlindSpots.filter((s) => !found.has(s.id));
+    return attemptTurn(0, null, null, []);
   }
 
   /**
@@ -465,103 +372,44 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
    * should be able to answer you about it.
    */
   private async checkSpoilers(text: string, bp: ScenarioBlueprint, signal: AbortSignal): Promise<GuardVerdict> {
-    const hidden = this.hiddenSpots(bp);
-    const verdict = await this.guardAgainst(text, hidden, signal);
-    if (!verdict.leak || this.pendingJudgements() === 0) return verdict;
-    await this.judgementsSettled(signal);
-    const stillHidden = this.hiddenSpots(bp);
-    return stillHidden.length < hidden.length ? this.guardAgainst(text, stillHidden, signal) : verdict;
+    const hidden = this.hidden(bp);
+    const verdict = await guard(this.models, text, hidden, signal);
+    if (!verdict.leak || this.store.pendingJudgements() === 0) return verdict;
+    await waitFor(() => this.store.pendingJudgements() === 0, { timeoutMs: JUDGE_WAIT_MS, signal });
+    const stillHidden = this.hidden(bp);
+    return stillHidden.length < hidden.length ? guard(this.models, text, stillHidden, signal) : verdict;
   }
 
-  /** Free phrase match first; the guard model only runs when that finds nothing. Fails closed. */
-  private async guardAgainst(text: string, spots: BlindSpot[], signal: AbortSignal): Promise<GuardVerdict> {
-    if (spots.length === 0) return { leak: false, ids: [], source: "terms" };
-    const termHits = findLeakTerms(text, spots);
-    if (termHits.length > 0) return { leak: true, ids: termHits, source: "terms" };
-
-    const ids = spots.map((s) => s.id);
-    for (let i = 0; i < 2; i++) {
-      const r = await this.models.text("guard", { ...guardPrompt(spots, text), abortSignal: signal });
-      const parsed = parseGuardReply(r.value, ids);
-      if (parsed) return { ...parsed, source: "model" };
-    }
-    return { leak: true, ids: [], source: "model_unreadable" };
-  }
-
-  /** Wait until every message you sent has been judged, or JUDGE_WAIT_MS passes. */
-  private async judgementsSettled(signal: AbortSignal) {
-    const until = Date.now() + JUDGE_WAIT_MS;
-    while (this.pendingJudgements() > 0 && Date.now() < until) {
-      if (signal.aborted) throw abortError();
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    }
-    if (signal.aborted) throw abortError();
-  }
-
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
   // Hints. They come from the moderator, outside the debate: speakers and the
   // judge never see them.
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
 
-  /** Keep going on the blind spot you already had a hint for; otherwise start on the next hidden one. */
-  private pickHintTarget(bp: ScenarioBlueprint): { spot: BlindSpot; level: 1 | 2 } | null {
-    const used = this.hintCounts();
-    const open = this.hiddenSpots(bp).filter((s) => (used[s.id] ?? 0) < HINTS_PER_SPOT);
-    const spot = open.find((s) => (used[s.id] ?? 0) > 0) ?? open[0];
-    if (!spot) return null;
-    return { spot, level: (used[spot.id] ?? 0) === 0 ? 1 : 2 };
-  }
-
-  /** Why a drafted hint can't be shown, or null if it's fine. */
-  private hintProblem(text: string, spot: BlindSpot, bp: ScenarioBlueprint): string | null {
-    if (normalize(text).includes(normalize(spot.concept)) || findLeakTerms(text, [spot]).length > 0) {
-      return "it used one of the banned words";
-    }
-    const others = this.hiddenSpots(bp).filter((s) => s.id !== spot.id);
-    if (findLeakTerms(text, others).length > 0) return "it pointed at a different weakness";
-    return null;
-  }
-
-  private async writeHint(spot: BlindSpot, level: 1 | 2) {
+  private async writeHint(bp: ScenarioBlueprint, spot: BlindSpot, level: 1 | 2) {
     try {
-      const bp = this.blueprint();
-      if (!bp) return;
-      const earlierHints = this.sql<{ content: string }>`
-        SELECT content FROM messages WHERE kind = 'hint' AND data = ${spot.id} ORDER BY seq`.map((r) => r.content);
-      let hint: string | null = null;
-      let problem: string | undefined;
-      try {
-        for (let attempt = 0; attempt < 2 && !hint; attempt++) {
-          const r = await this.models.structured(
-            "hint",
-            HintSchema,
-            hintPrompt({
-              title: bp.title,
-              publicBrief: bp.publicBrief,
-              target: spot,
-              level,
-              earlierHints,
-              transcript: this.recentTranscript(10),
-              retryBecause: problem,
-            }),
-          );
-          const draft = limitSentences(r.value.hint, 2);
-          problem = this.hintProblem(draft, spot, bp) ?? undefined;
-          if (!problem) hint = draft;
-        }
-      } catch (err) {
-        console.error("hint model failed", err);
-        const friendly = this.noteModelError(err);
-        if (this.dailyBudgetSpent) {
-          this.patch({ error: friendly ?? "There's no model time left for hints." });
-          return;
-        }
+      const earlierHints = this.store.hintsFor(spot.id);
+      const draft = async (retryBecause?: string) => {
+        const prompt = hintPrompt({
+          title: bp.title,
+          publicBrief: bp.publicBrief,
+          target: spot,
+          level,
+          earlierHints,
+          transcript: this.store.transcript(10),
+          retryBecause,
+        });
+        return limitSentences((await this.models.structured("hint", HintSchema, prompt)).value.hint, 2);
+      };
+      const others = () => this.hidden(bp).filter((s) => s.id !== spot.id);
+      const drafted = await attempt("hint model failed", retryUntil(2, draft, (hint) => hintProblem(hint, spot, others())));
+      if (!drafted.ok) {
+        const friendly = this.noteModelError(drafted.error);
+        if (this.dailyBudgetSpent) return this.patch({ error: friendly ?? "There's no model time left for hints." });
       }
       // The meeting may have ended while the hint was being written.
-      const phase = this.moderator().phase;
-      if (phase !== "debating" && phase !== "awaiting_user") return;
-      this.setMeta("hints", { ...this.hintCounts(), [spot.id]: level });
-      this.addMessage("moderator", hint ?? FALLBACK_HINTS[level], { kind: "hint", data: spot.id });
+      if (!isOpen(this.store.moderator().phase)) return;
+      this.store.setMeta("hints", { ...this.store.hintCounts(), [spot.id]: level });
+      this.addMessage("moderator", (drafted.ok ? drafted.value : null) ?? FALLBACK_HINTS[level], { kind: "hint", data: spot.id });
       this.patch({ hintsUsed: this.state.hintsUsed + 1 });
     } catch (err) {
       console.error("hint failed", err);
@@ -571,101 +419,70 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     }
   }
 
-  private hintCounts(): Record<string, number> {
-    return this.getMeta<Record<string, number>>("hints") ?? {};
-  }
+  // ---------------------------------------------------------------------------
+  // Shadow judge, write-ups and debrief: queued tasks, so every message sent
+  // before the meeting ended is judged (and its finds written up) before the
+  // debrief is written.
+  // ---------------------------------------------------------------------------
 
-  // -------------------------------------------------------------------------
-  // Shadow judge and debrief (run from the agent's durable queue, one at a
-  // time, in the order they were queued: every message sent before the
-  // meeting ended is judged before the debrief is written)
-  // -------------------------------------------------------------------------
-
-  async judgeUserMessage(payload: { messageId: string }) {
+  async judgeUserMessage({ messageId }: { messageId: string }) {
     try {
-      const bp = this.blueprint();
-      const row = this.sql<{ content: string }>`SELECT content FROM messages WHERE id = ${payload.messageId} AND speaker = 'user'`[0];
-      if (!row || this.isJudged(payload.messageId)) return;
+      const userText = this.store.userText(messageId);
+      if (userText === undefined || this.store.isJudged(messageId)) return;
+      const bp = this.store.blueprint();
       // A message sent while the meeting was open still counts after it ends, until the debrief is written.
-      if (!bp || this.state.debrief) {
-        this.markJudged(payload.messageId, "skipped");
-        return;
-      }
-
-      let verdictJson = "error";
-      let acceptedJson = "{}";
-      try {
-        const r = await this.models.structured("judge", JudgeVerdictSchema, {
-          ...judgePrompt({
-            blueprint: bp,
-            alreadyUncovered: this.state.uncovered.map((u) => u.id),
-            transcript: this.recentTranscript(8),
-            userText: row.content,
-          }),
-          tag: row.content,
-        });
-        verdictJson = JSON.stringify(r.value);
-
-        const accepted = acceptJudgeVerdict(r.value, {
-          userText: row.content,
-          blindSpotIds: bp.targetBlindSpots.map((s) => s.id),
-          alreadyUncovered: this.state.uncovered.map((u) => u.id),
-          existingDecisions: this.state.decisions.map((d) => d.summary),
-        });
-        acceptedJson = JSON.stringify(accepted);
-
-        // Only the found blind spots' names become public.
-        const hints = this.hintCounts();
-        const uncovered = [
-          ...this.state.uncovered,
-          ...accepted.uncoveredIds.map((id) => ({
-            id,
-            concept: bp.targetBlindSpots.find((s) => s.id === id)!.concept,
-            hints: hints[id] ?? 0,
-          })),
-        ];
-        const decisions = [...this.state.decisions, ...accepted.decisions.map((d) => ({ id: crypto.randomUUID(), ...d }))];
-        this.patch({
-          uncovered,
-          decisions,
-          progressScore: progressScore(uncovered, bp.targetBlindSpots.length, decisions.length),
-          notesPending: this.state.notesPending + accepted.uncoveredIds.length,
-        });
-        // Each find gets a write-up, queued ahead of the debrief so the debrief can show it.
-        for (const spotId of accepted.uncoveredIds) {
-          try {
-            await this.queue("writeNote", { spotId, messageId: payload.messageId }, { retry: { maxAttempts: 1 } });
-          } catch (err) {
-            console.error("couldn't queue the write-up", err);
-            this.patch({ notesPending: Math.max(0, this.state.notesPending - 1) });
-          }
-        }
-        if (uncovered.length >= bp.targetBlindSpots.length) await this.finishMeeting("all_uncovered");
-      } catch (err) {
-        console.error("judge failed", err);
-        const friendly = this.noteModelError(err);
+      if (!bp || this.state.debrief) return this.store.markJudged(messageId, "skipped");
+      const judged = await attempt("judge failed", this.judge(bp, userText, messageId));
+      if (!judged.ok) {
+        const friendly = this.noteModelError(judged.error);
         if (friendly) this.patch({ error: friendly });
       }
-      this.markJudged(payload.messageId, verdictJson, acceptedJson);
+      const log = judged.ok ? judged.value : { verdict: "error", accepted: "{}" };
+      this.store.markJudged(messageId, log.verdict, log.accepted);
     } finally {
-      this.patch({ judging: this.pendingJudgements() > 0 });
+      this.patch({ judging: this.store.pendingJudgements() > 0 });
     }
   }
 
+  /** Ask the judge about one message, keep what holds up, and update the board. Returns the private log entry. */
+  private async judge(bp: ScenarioBlueprint, userText: string, messageId: string) {
+    const found = () => this.state.uncovered.map((u) => u.id);
+    const { value } = await this.models.structured("judge", JudgeVerdictSchema, {
+      ...judgePrompt({ blueprint: bp, alreadyUncovered: found(), transcript: this.store.transcript(8), userText }),
+      tag: userText,
+    });
+    const accepted = acceptJudgeVerdict(value, {
+      userText,
+      blindSpotIds: bp.targetBlindSpots.map((s) => s.id),
+      alreadyUncovered: found(),
+      existingDecisions: this.state.decisions.map((d) => d.summary),
+    });
+    const board = credit(this.state, accepted, bp, this.store.hintCounts());
+    this.patch({ ...board, notesPending: this.state.notesPending + accepted.uncoveredIds.length });
+    // Each find gets a write-up, queued ahead of the debrief so the debrief can show it.
+    for (const spotId of accepted.uncoveredIds) {
+      if (!(await this.enqueue("writeNote", { spotId, messageId }))) this.patch({ notesPending: Math.max(0, this.state.notesPending - 1) });
+    }
+    if (board.uncovered.length >= bp.targetBlindSpots.length) await this.finishMeeting("all_uncovered");
+    return { verdict: JSON.stringify(value), accepted: JSON.stringify(accepted) };
+  }
+
   /** The write-up of a blind spot you found, posted to the transcript. */
-  async writeNote(payload: { spotId: string; messageId: string }) {
+  async writeNote({ spotId, messageId }: { spotId: string; messageId: string }) {
     try {
-      const bp = this.blueprint();
-      const spot = bp?.targetBlindSpots.find((s) => s.id === payload.spotId);
-      if (!bp || !spot || this.hasNote(spot.id) || this.dailyBudgetSpent) return;
-      const traineeWords = this.sql<{ content: string }>`SELECT content FROM messages WHERE id = ${payload.messageId}`[0]?.content ?? "";
-      const hidden = this.hiddenSpots(bp);
-      const r = await this.models.structured(
-        "note",
-        BlindSpotNoteSchema,
-        notePrompt({ title: bp.title, publicBrief: bp.publicBrief, spot, traineeWords, stillHidden: hidden }),
-      );
-      const note: PublicNote = { spotId: spot.id, concept: spot.concept, ...scrubNote(r.value, this.hiddenSpots(bp)) };
+      const bp = this.store.blueprint();
+      const spot = bp?.targetBlindSpots.find((s) => s.id === spotId);
+      if (!bp || !spot || this.store.hasNote(spotId) || this.dailyBudgetSpent) return;
+      const prompt = notePrompt({
+        title: bp.title,
+        publicBrief: bp.publicBrief,
+        spot,
+        traineeWords: this.store.messageText(messageId) ?? "",
+        stillHidden: this.hidden(bp),
+      });
+      const { value } = await this.models.structured("note", BlindSpotNoteSchema, prompt);
+      // Scrubbed against what is hidden now: the judge may have credited more while this was written.
+      const note = { spotId, concept: spot.concept, ...scrubNote(value, this.hidden(bp)) };
       this.addMessage("moderator", `Blind spot found: ${spot.concept}`, { kind: "note", note });
     } catch (err) {
       console.error("write-up failed", err);
@@ -678,60 +495,23 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
   async generateDebrief() {
     if (this.state.debrief) return;
     try {
-      const bp = this.blueprint();
-      if (!bp) {
-        this.patch({ debriefPending: false });
-        return;
-      }
-      const uncoveredIds = this.state.uncovered.map((u) => u.id);
-      let debrief: Debrief | null = null;
-      let error: string | null = null;
-      try {
-        const r = await this.models.structured(
-          "debrief",
-          DebriefSchema,
-          debriefPrompt({
-            blueprint: bp,
-            uncoveredIds,
-            hints: this.hintCounts(),
-            decisions: this.state.decisions,
-            transcript: this.recentTranscript(40),
-          }),
-        );
-        debrief = r.value;
-      } catch (err) {
-        console.error("debrief model failed", err);
-        error = this.noteModelError(err) ?? "The written feedback failed, but here is everything that was hidden.";
-      }
-
-      // The reveal doesn't depend on the model: it comes straight from the private tables.
-      const found = new Set(uncoveredIds);
-      const flaws = this.sql<{ speaker: string; intentional_flaw: string | null }>`
-        SELECT speaker, intentional_flaw FROM turn_meta ORDER BY rowid`;
-      const pub: PublicDebrief = {
-        scores: debrief
-          ? {
-              criticalThinking: debrief.criticalThinking,
-              tradeOffReasoning: debrief.tradeOffReasoning,
-              communicationClarity: debrief.communicationClarity,
-            }
-          : null,
-        strongestMoment: debrief?.strongestMoment ?? "",
-        nextTimeTry: debrief?.nextTimeTry ?? [],
-        blindSpots: bp.targetBlindSpots.map((s) => ({
-          id: s.id,
-          concept: s.concept,
-          description: s.description,
-          uncoveredByUser: found.has(s.id),
-          hints: this.hintCounts()[s.id] ?? 0,
-          whyItMatters: found.has(s.id) ? null : (debrief?.missedExplanations.find((m) => m.blindSpotId === s.id)?.whyItMatters ?? null),
-        })),
-        personaFlaws: SPEAKER_ROLES.map((role) => ({
-          speaker: role,
-          flaws: [...new Set(flaws.filter((f) => f.speaker === role && f.intentional_flaw).map((f) => f.intentional_flaw!.trim()))],
-        })),
-      };
-      this.patch({ debrief: pub, debriefPending: false, error });
+      const bp = this.store.blueprint();
+      if (!bp) return this.patch({ debriefPending: false });
+      const found = new Set(this.state.uncovered.map((u) => u.id));
+      const hints = this.store.hintCounts();
+      const prompt = debriefPrompt({
+        blueprint: bp,
+        uncoveredIds: [...found],
+        hints,
+        decisions: this.state.decisions,
+        transcript: this.store.transcript(40),
+      });
+      const written = await attempt("debrief model failed", this.models.structured("debrief", DebriefSchema, prompt));
+      this.patch({
+        debrief: publicDebrief(bp, written.ok ? written.value.value : null, found, hints, this.store.personaFlaws()),
+        debriefPending: false,
+        error: written.ok ? null : (this.noteModelError(written.error) ?? "The written feedback failed, but here is everything that was hidden."),
+      });
     } catch (err) {
       console.error("debrief failed", err);
       this.patch({ debriefPending: false, error: "Couldn't put the debrief together." });
@@ -739,23 +519,22 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
   }
 
   private async finishMeeting(reason: EndReason): Promise<boolean> {
-    const next = this.transition({ type: "end" });
-    if (!next) return false;
+    if (!this.transition({ type: "end" })) return false;
     this.inFlight?.abort();
     this.addMessage("moderator", moderatorLines.end(reason));
     this.patch({ speakingNow: null, debriefPending: true });
-    try {
-      await this.queue("generateDebrief", {}, { retry: { maxAttempts: 1 } });
-    } catch (err) {
-      console.error("couldn't queue the debrief", err);
-      this.runInBackground(() => this.generateDebrief());
-    }
+    if (!(await this.enqueue("generateDebrief", {}))) this.runInBackground(() => this.generateDebrief());
     return true;
   }
 
-  // -------------------------------------------------------------------------
+  /** Puts a task on the durable queue. False (and logged) if that failed. */
+  private async enqueue(task: QueuedTask, payload: object): Promise<boolean> {
+    return (await attempt(`couldn't queue ${task}`, this.queue(task, payload, { retry: { maxAttempts: 1 } }))).ok;
+  }
+
+  // ---------------------------------------------------------------------------
   // Budgets
-  // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
 
   private get limits(): Limits {
     return limitsFrom(this.env);
@@ -765,147 +544,65 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     return this.env.DailyBudget.getByName("global");
   }
 
-  /** Why the meeting has to wrap up before the next speaker call, if it does. */
   private budgetReason(): EndReason | null {
-    if (this.dailyBudgetSpent) return "daily_budget";
-    if (this.state.usage.estimatedNeurons >= this.limits.meetingNeuronCap) return "meeting_budget";
-    return null;
+    return budgetReason(this.dailyBudgetSpent, this.state.usage.estimatedNeurons, this.limits.meetingNeuronCap);
   }
 
   /** Records one model request: in this meeting's log, in the public usage, and in the app-wide budget. */
   private async onModelUsage(u: UsageReport) {
-    this.sql`INSERT INTO usage_log (role, model, input_tokens, output_tokens, neurons, ts)
-      VALUES (${u.role}, ${u.model}, ${u.inputTokens}, ${u.outputTokens}, ${u.neurons}, ${Date.now()})`;
-    const total = this.state.usage;
-    this.patch({
-      usage: {
-        calls: total.calls + 1,
-        inputTokens: total.inputTokens + u.inputTokens,
-        outputTokens: total.outputTokens + u.outputTokens,
-        estimatedNeurons: Math.round(total.estimatedNeurons + u.neurons),
-      },
-    });
-    try {
-      const { exhausted } = await this.budget.recordNeurons(u.neurons, this.limits);
-      if (exhausted) this.dailyBudgetSpent = true;
-    } catch (err) {
-      console.error("couldn't report usage to the daily budget", err);
-    }
+    this.store.logUsage(u);
+    this.patch({ usage: addUsage(this.state.usage, u) });
+    const recorded = await attempt("couldn't report usage to the daily budget", this.budget.recordNeurons(u.neurons, this.limits));
+    if (recorded.ok && recorded.value.exhausted) this.dailyBudgetSpent = true;
   }
 
   /** The friendly text for a model error; also tells the app-wide budget when the allowance ran out. */
   private noteModelError(err: unknown): string | null {
     if (isAllowanceExhausted(err)) {
       this.dailyBudgetSpent = true;
-      this.budget.markExhausted().catch((e: unknown) => console.error("couldn't mark the budget exhausted", e));
+      void attempt("couldn't mark the budget exhausted", this.budget.markExhausted());
     }
     return friendlyAIError(err);
   }
 
   private async releaseSlot() {
-    try {
-      await this.budget.releaseMeeting(this.name);
-    } catch (err) {
-      console.error("couldn't give the meeting slot back", err);
-    }
+    await attempt("couldn't give the meeting slot back", this.budget.releaseMeeting(this.name));
   }
 
-  // -------------------------------------------------------------------------
-  // Storage
-  // -------------------------------------------------------------------------
-
-  /**
-   * Schema changes, applied in order and recorded in `meta.schema_version`.
-   * Never edit a step that has shipped: add a new one.
-   */
-  private migrate() {
-    this.sql`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`;
-    const steps: Array<() => void> = [
-      // 1: the original tables.
-      () => {
-        this.sql`CREATE TABLE IF NOT EXISTS messages (
-          seq INTEGER PRIMARY KEY AUTOINCREMENT,
-          id TEXT UNIQUE NOT NULL,
-          speaker TEXT NOT NULL,
-          content TEXT NOT NULL,
-          attack TEXT,
-          ts INTEGER NOT NULL,
-          epoch INTEGER NOT NULL
-        )`;
-        this.sql`CREATE TABLE IF NOT EXISTS turn_meta (
-          message_id TEXT PRIMARY KEY,
-          speaker TEXT NOT NULL,
-          intentional_flaw TEXT,
-          guard_attempts INTEGER NOT NULL,
-          guard_result TEXT NOT NULL
-        )`;
-        this.sql`CREATE TABLE IF NOT EXISTS judge_results (
-          message_id TEXT PRIMARY KEY,
-          verdict TEXT NOT NULL,
-          accepted TEXT NOT NULL,
-          ts INTEGER NOT NULL
-        )`;
-        this.sql`CREATE TABLE IF NOT EXISTS usage_log (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          role TEXT NOT NULL,
-          model TEXT NOT NULL,
-          input_tokens INTEGER NOT NULL,
-          output_tokens INTEGER NOT NULL,
-          neurons REAL NOT NULL,
-          ts INTEGER NOT NULL
-        )`;
-      },
-      // 2: messages.epoch was written but never read.
-      () => {
-        this.sql`ALTER TABLE messages DROP COLUMN epoch`;
-      },
-      // 3: hints and blind spot write-ups share the transcript; speakers say whose point they answer.
-      () => {
-        this.sql`ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'say'`;
-        this.sql`ALTER TABLE messages ADD COLUMN reply_to TEXT`;
-        this.sql`ALTER TABLE messages ADD COLUMN data TEXT`;
-      },
-    ];
-    const from = this.getMeta<number>("schema_version") ?? 0;
-    for (let v = from; v < steps.length; v++) {
-      steps[v]!();
-      this.setMeta("schema_version", v + 1);
-    }
-  }
+  // ---------------------------------------------------------------------------
+  // Plumbing
+  // ---------------------------------------------------------------------------
 
   private async scheduleExpiry() {
-    if (this.getMeta<boolean>("expiry_scheduled")) return;
+    if (this.store.getMeta<boolean>("expiry_scheduled")) return;
     await this.schedule(EXPIRE_AFTER_SECONDS, "expireMeeting");
-    this.setMeta("expiry_scheduled", true);
+    this.store.setMeta("expiry_scheduled", true);
   }
 
-  /** After a restart, a user message with no judge result and no queued judge task will never be judged. */
-  private async settleLostJudgements() {
-    for (const { id } of this.sql<{ id: string }>`SELECT m.id FROM messages m
-      LEFT JOIN judge_results j ON j.message_id = m.id
-      WHERE m.speaker = 'user' AND j.message_id IS NULL`) {
-      const queued = await this.getQueues("messageId", id);
-      if (queued.length === 0) this.markJudged(id, "skipped");
-    }
-    this.patch({ judging: this.pendingJudgements() > 0 });
-  }
+  /**
+   * After a restart: a message with no judge result and no queued judge task
+   * will never be judged, and a write-up that isn't queued will never come.
+   */
+  private async settleLostWork() {
+    const isQueued = async (key: string, value: string) => (await this.getQueues(key, value)).length > 0;
 
-  /** After a restart, count the write-ups still queued, so the board doesn't wait for one that will never come. */
-  private async settleLostNotes() {
+    const unjudged = this.store.unjudgedMessages();
+    const judgeQueued = await Promise.all(unjudged.map((id) => isQueued("messageId", id)));
+    unjudged.filter((_, i) => !judgeQueued[i]).forEach((id) => this.store.markJudged(id, "skipped"));
+    this.patch({ judging: this.store.pendingJudgements() > 0 });
+
     if (this.state.notesPending === 0) return;
-    let queued = 0;
-    for (const u of this.state.uncovered) {
-      if (!this.hasNote(u.id)) queued += (await this.getQueues("spotId", u.id)).length > 0 ? 1 : 0;
-    }
-    this.patch({ notesPending: queued });
+    const unwritten = this.state.uncovered.filter((u) => !this.store.hasNote(u.id));
+    const queuedNotes = await Promise.all(unwritten.map((u) => isQueued("spotId", u.id)));
+    this.patch({ notesPending: queuedNotes.filter(Boolean).length });
   }
 
   private get models(): ModelClient {
-    this.client ??= createModelClient(this.env, {
-      sessionAffinity: this.sessionAffinity,
-      onUsage: (u) => this.onModelUsage(u),
-    });
-    return this.client;
+    return (this.client ??= createModelClient(this.env, { sessionAffinity: this.sessionAffinity, onUsage: (u) => this.onModelUsage(u) }));
+  }
+
+  private hidden(bp: ScenarioBlueprint): BlindSpot[] {
+    return hiddenSpots(bp, this.state.uncovered);
   }
 
   /** Read-modify-write with no await in between, so concurrent tasks can't overwrite each other. */
@@ -913,95 +610,28 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     this.setState({ ...this.state, ...partial });
   }
 
-  private getMeta<T>(key: string): T | null {
-    const row = this.sql<{ value: string }>`SELECT value FROM meta WHERE key = ${key}`[0];
-    return row ? (JSON.parse(row.value) as T) : null;
-  }
-
-  private setMeta(key: string, value: unknown) {
-    const json = JSON.stringify(value);
-    this.sql`INSERT INTO meta (key, value) VALUES (${key}, ${json})
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
-  }
-
-  private blueprint(): ScenarioBlueprint | null {
-    return this.getMeta<ScenarioBlueprint>("blueprint");
-  }
-
-  private moderator(): ModeratorState {
-    return this.getMeta<ModeratorState>("moderator") ?? INITIAL_MODERATOR;
-  }
-
-  private saveModerator(m: ModeratorState) {
-    this.setMeta("moderator", m);
-    this.patch({ phase: m.phase, tensionCount: m.tensionCount, round: m.rounds, epoch: m.epoch });
-  }
-
   /** Apply a moderator event; returns the new state, or null if the event didn't apply. */
   private transition(event: ModeratorEvent): ModeratorState | null {
-    const before = this.moderator();
+    const before = this.store.moderator();
     const after = reduce(before, event);
     if (after === before) return null;
-    this.saveModerator(after);
+    this.store.setMeta("moderator", after);
+    this.patch({ phase: after.phase, tensionCount: after.tensionCount, round: after.rounds, epoch: after.epoch });
     return after;
   }
 
-  /**
-   * Store a message and send it to every browser. `data` is private (a hint's
-   * blind spot id); a note is public and goes out with the message.
-   */
-  private addMessage(
-    speaker: Speaker,
-    content: string,
-    extra: { kind?: MessageKind; replyTo?: Speaker | null; note?: PublicNote; data?: string } = {},
-  ): PublicMessage {
-    const id = crypto.randomUUID();
-    const ts = Date.now();
-    const kind = extra.kind ?? "say";
-    const replyTo = extra.replyTo ?? null;
-    const data = extra.note ? JSON.stringify(extra.note) : (extra.data ?? null);
-    const seq = this.sql<{ seq: number }>`INSERT INTO messages (id, speaker, content, attack, ts, kind, reply_to, data)
-      VALUES (${id}, ${speaker}, ${content}, ${null}, ${ts}, ${kind}, ${replyTo}, ${data}) RETURNING seq`[0]!.seq;
-    const message: PublicMessage = { id, seq, speaker, content, attack: null, ts, kind, replyTo, note: extra.note ?? null };
+  /** Store a message and send it to every browser. A note is public and goes out with it; `data` stays private. */
+  private addMessage(speaker: Speaker, content: string, extras: Partial<Omit<NewMessage, "speaker" | "content">> = {}): PublicMessage {
+    const message = this.store.addMessage({
+      speaker,
+      content,
+      kind: extras.kind ?? "say",
+      replyTo: extras.replyTo ?? null,
+      note: extras.note ?? null,
+      data: extras.data ?? null,
+    });
     this.send({ type: "archarena:turn", message });
     return message;
-  }
-
-  /** The debate itself, without hints or write-ups: what speakers, the judge and the debrief read. */
-  private recentTranscript(limit: number): TranscriptLine[] {
-    return this.sql<{ speaker: string; content: string; attack: string | null }>`
-      SELECT speaker, content, attack FROM messages WHERE kind = 'say' ORDER BY seq DESC LIMIT ${limit}`
-      .reverse()
-      .map((r) => ({ speaker: r.speaker as Speaker, content: r.content, attack: r.attack }));
-  }
-
-  /** A speaker's own latest lines, newest first. */
-  private ownLines(speaker: SpeakerRole, limit: number): string[] {
-    return this.sql<{ content: string }>`
-      SELECT content FROM messages WHERE kind = 'say' AND speaker = ${speaker} ORDER BY seq DESC LIMIT ${limit}`.map((r) => r.content);
-  }
-
-  private hasNote(spotId: string): boolean {
-    return this.sql<{ data: string | null }>`SELECT data FROM messages WHERE kind = 'note'`.some(
-      (r) => r.data !== null && (JSON.parse(r.data) as PublicNote).spotId === spotId,
-    );
-  }
-
-  private isJudged(messageId: string): boolean {
-    return (this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM judge_results WHERE message_id = ${messageId}`[0]?.n ?? 0) > 0;
-  }
-
-  private markJudged(messageId: string, verdict: string, accepted = "{}") {
-    this.sql`INSERT OR REPLACE INTO judge_results (message_id, verdict, accepted, ts)
-      VALUES (${messageId}, ${verdict}, ${accepted}, ${Date.now()})`;
-  }
-
-  private pendingJudgements(): number {
-    return (
-      this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM messages m
-        LEFT JOIN judge_results j ON j.message_id = m.id
-        WHERE m.speaker = 'user' AND j.message_id IS NULL`[0]?.n ?? 0
-    );
   }
 
   private send(event: ServerEvent) {
@@ -1010,6 +640,6 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
 
   /** Keep the Durable Object in memory while background work runs. */
   private runInBackground(fn: () => Promise<void>) {
-    this.keepAliveWhile(fn).catch((err) => console.error("background task failed", err));
+    this.keepAliveWhile(fn).catch((err: unknown) => console.error("background task failed", err));
   }
 }

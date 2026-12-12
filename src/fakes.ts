@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { sleep } from "./async";
 import type { CallResult, ModelClient, ModelRequest, Role, UsageReport } from "./models";
 import type { BlindSpotNote, Debrief, JudgeVerdict, ScenarioBlueprint, SpeakerRole, SpeakerTurn } from "./schemas";
 
@@ -49,8 +50,7 @@ export const FAKE_BLUEPRINT: ScenarioBlueprint = {
 
 export const FAKE_SECRET_MARKER = "SECRET-FLAW";
 
-/** Tests change these to shape the fakes' behaviour; `resetFakes` puts them back. */
-export const FAKE_CONFIG = {
+const fakeDefaults = () => ({
   /** How long a speaker "thinks"; long enough to click Interrupt in tests. */
   speakerDelayMs: 0,
   /** This many speaker calls produce a turn that leaks a blind spot before clean ones come back. */
@@ -71,19 +71,13 @@ export const FAKE_CONFIG = {
   hintReplies: [] as string[],
   /** Every call the fakes received, with its prompt, for assertions. */
   calls: [] as Array<{ role: Role; tag?: string; prompt: string }>,
-};
+});
+
+/** Tests change these to shape the fakes' behaviour; `resetFakes` puts them back. */
+export const FAKE_CONFIG = fakeDefaults();
 
 export function resetFakes(): void {
-  FAKE_CONFIG.speakerDelayMs = 0;
-  FAKE_CONFIG.leakingSpeakerCalls = 0;
-  FAKE_CONFIG.failingRoles = [];
-  FAKE_CONFIG.failure = "error";
-  FAKE_CONFIG.guardReply = null;
-  FAKE_CONFIG.neuronsPerCall = 0;
-  FAKE_CONFIG.speakerLines = [];
-  FAKE_CONFIG.judgeDelayMs = 0;
-  FAKE_CONFIG.hintReplies = [];
-  FAKE_CONFIG.calls = [];
+  Object.assign(FAKE_CONFIG, fakeDefaults());
   speakerCall = 0;
 }
 
@@ -102,17 +96,6 @@ const PROPOSALS: Record<SpeakerRole, string[]> = {
   ],
 };
 
-function delay(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
-      clearTimeout(t);
-      reject(new DOMException("Aborted", "AbortError"));
-    });
-  });
-}
-
 const usage = { inputTokens: 100, outputTokens: 20 };
 let speakerCall = 0;
 
@@ -122,13 +105,78 @@ export interface FakeClientOptions {
   onUsage?: (report: UsageReport) => void | Promise<void>;
 }
 
+/** A plain substring match, deliberately not the guardrail's matcher, so tests of the judge path don't depend on the code they check. */
+function fakeVerdict(userText: string): JudgeVerdict {
+  const lower = userText.toLowerCase();
+  const uncovered = FAKE_BLUEPRINT.targetBlindSpots.flatMap((spot) => {
+    const term = spot.leakTerms.find((t) => lower.includes(t.toLowerCase()));
+    if (!term) return [];
+    const at = lower.indexOf(term.toLowerCase());
+    return [{ blindSpotId: spot.id, evidenceQuote: userText.slice(at, at + term.length) }];
+  });
+  const accept = userText.match(/I'd accept ([^.!?]+)/i);
+  const decisions = accept ? [{ summary: `Accept ${accept[1]}`, tradeOffAcknowledged: "Stated by the user", evidenceQuote: accept[0] }] : [];
+  return { uncovered, decisions };
+}
+
+function fakeTurn(speaker: SpeakerRole, prompt: string): SpeakerTurn {
+  const leaking = FAKE_CONFIG.leakingSpeakerCalls > 0;
+  if (leaking) FAKE_CONFIG.leakingSpeakerCalls--;
+  const scripted = FAKE_CONFIG.speakerLines.shift();
+  const options = PROPOSALS[speaker];
+  return {
+    reaction: /You are opening the meeting/.test(prompt) ? "" : "I hear the point, but it adds work we can't staff.",
+    proposal: leaking
+      ? "Shard by video id, but a hot partition from one viral video could melt a node."
+      : (scripted ?? options[speakerCall++ % options.length] ?? options[0]!),
+    // Deliberately names a blind spot: it must never reach the browser.
+    intentionalFlaw: `${FAKE_SECRET_MARKER}(${speaker}): ignoring hot partition skew and failover data loss.`,
+  };
+}
+
+const FAKE_DEBRIEF: Debrief = {
+  criticalThinking: { score: 4, comment: "You questioned the write path early." },
+  tradeOffReasoning: { score: 3, comment: "You named costs but not alternatives." },
+  communicationClarity: { score: 4, comment: "Short and specific." },
+  missedExplanations: FAKE_BLUEPRINT.targetBlindSpots.map((s) => ({ blindSpotId: s.id, whyItMatters: `Why ${s.id} matters.` })),
+  strongestMoment: "Asking what happens when a client retries.",
+  nextTimeTry: ["Ask about failure modes before scale."],
+};
+
+const FAKE_NOTE: BlindSpotNote = {
+  whatYouSpotted: "You noticed that a retried request can be counted again.",
+  theProblem:
+    "A client that times out cannot tell a lost request from a lost reply, so it sends again. Unless the server can recognise the repeat, it applies it twice.",
+  example: "1. A phone sends a view ping. 2. The reply is lost. 3. The phone retries and the count goes up twice.",
+  approaches: [
+    { name: "Request ids", howItWorks: "Each ping carries an id the server remembers for a while.", tradeOff: "The server has to store recent ids." },
+    // Names another blind spot on purpose: the agent must scrub it before publishing.
+    { name: "Sharded counters", howItWorks: "Spread counts over many keys to avoid a hot partition.", tradeOff: "Reads must sum every shard." },
+  ],
+  inThisSystem: "Start with request ids kept for a few minutes. A hot partition is a separate concern.",
+};
+
+/** What each role answers. Roles missing here have no structured output in the fakes. */
+const STRUCTURED: Partial<Record<Role, (req: ModelRequest, speakerDelayMs: number) => Promise<unknown>>> = {
+  scenario: async () => structuredClone(FAKE_BLUEPRINT),
+  speaker: async (req, delayMs) => {
+    await sleep(delayMs, req.abortSignal);
+    return fakeTurn((req.tag ?? "pragmatist") as SpeakerRole, req.prompt);
+  },
+  judge: async (req) => {
+    await sleep(FAKE_CONFIG.judgeDelayMs);
+    return fakeVerdict(req.tag ?? "");
+  },
+  debrief: async () => structuredClone(FAKE_DEBRIEF),
+  hint: async () => ({ hint: FAKE_CONFIG.hintReplies.shift() ?? "What does a phone do when it hears nothing back from the server after a few seconds?" }),
+  note: async () => structuredClone(FAKE_NOTE),
+};
+
 export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient {
-  const begin = async (role: Role, req: ModelRequest) => {
+  const begin = (role: Role, req: ModelRequest) => {
     FAKE_CONFIG.calls.push({ role, tag: req.tag, prompt: req.prompt });
-    if (FAKE_CONFIG.failingRoles.includes(role)) {
-      if (FAKE_CONFIG.failure === "timeout") throw new DOMException("The operation timed out.", "TimeoutError");
-      throw new Error(`fake: ${role} is down`);
-    }
+    if (!FAKE_CONFIG.failingRoles.includes(role)) return;
+    throw FAKE_CONFIG.failure === "timeout" ? new DOMException("The operation timed out.", "TimeoutError") : new Error(`fake: ${role} is down`);
   };
   const finish = async <T>(role: Role, value: T): Promise<CallResult<T>> => {
     const neurons = FAKE_CONFIG.neuronsPerCall;
@@ -138,89 +186,14 @@ export function createFakeModelClient(opts: FakeClientOptions = {}): ModelClient
 
   return {
     async structured<T>(role: Role, schema: z.ZodType<T>, req: ModelRequest & { shapeHint: string }): Promise<CallResult<T>> {
-      await begin(role, req);
-      let value: unknown;
-      switch (role) {
-        case "scenario":
-          value = structuredClone(FAKE_BLUEPRINT);
-          break;
-        case "speaker": {
-          await delay(opts.speakerDelayMs ?? FAKE_CONFIG.speakerDelayMs, req.abortSignal);
-          const speaker = (req.tag ?? "pragmatist") as SpeakerRole;
-          const options = PROPOSALS[speaker];
-          const leaking = FAKE_CONFIG.leakingSpeakerCalls > 0;
-          if (leaking) FAKE_CONFIG.leakingSpeakerCalls--;
-          const scripted = FAKE_CONFIG.speakerLines.shift();
-          const turn: SpeakerTurn = {
-            reaction: /You are opening the meeting/.test(req.prompt) ? "" : "I hear the point, but it adds work we can't staff.",
-            proposal: leaking
-              ? "Shard by video id, but a hot partition from one viral video could melt a node."
-              : (scripted ?? options[speakerCall++ % options.length] ?? options[0]!),
-            // Deliberately names a blind spot: it must never reach the browser.
-            intentionalFlaw: `${FAKE_SECRET_MARKER}(${speaker}): ignoring hot partition skew and failover data loss.`,
-          };
-          value = turn;
-          break;
-        }
-        case "judge": {
-          await delay(FAKE_CONFIG.judgeDelayMs);
-          // A plain substring match, deliberately not the guardrail's matcher, so tests of the
-          // judge path don't depend on the code they check.
-          const userText = req.tag ?? "";
-          const lower = userText.toLowerCase();
-          const verdict: JudgeVerdict = { uncovered: [], decisions: [] };
-          for (const spot of FAKE_BLUEPRINT.targetBlindSpots) {
-            const term = spot.leakTerms.find((t) => lower.includes(t.toLowerCase()));
-            if (term) {
-              const at = lower.indexOf(term.toLowerCase());
-              verdict.uncovered.push({ blindSpotId: spot.id, evidenceQuote: userText.slice(at, at + term.length) });
-            }
-          }
-          const accept = userText.match(/I'd accept ([^.!?]+)/i);
-          if (accept) {
-            verdict.decisions.push({ summary: `Accept ${accept[1]}`, tradeOffAcknowledged: "Stated by the user", evidenceQuote: accept[0] });
-          }
-          value = verdict;
-          break;
-        }
-        case "debrief": {
-          const d: Debrief = {
-            criticalThinking: { score: 4, comment: "You questioned the write path early." },
-            tradeOffReasoning: { score: 3, comment: "You named costs but not alternatives." },
-            communicationClarity: { score: 4, comment: "Short and specific." },
-            missedExplanations: FAKE_BLUEPRINT.targetBlindSpots.map((s) => ({ blindSpotId: s.id, whyItMatters: `Why ${s.id} matters.` })),
-            strongestMoment: "Asking what happens when a client retries.",
-            nextTimeTry: ["Ask about failure modes before scale."],
-          };
-          value = d;
-          break;
-        }
-        case "hint":
-          value = { hint: FAKE_CONFIG.hintReplies.shift() ?? "What does a phone do when it hears nothing back from the server after a few seconds?" };
-          break;
-        case "note": {
-          const note: BlindSpotNote = {
-            whatYouSpotted: "You noticed that a retried request can be counted again.",
-            theProblem: "A client that times out cannot tell a lost request from a lost reply, so it sends again. Unless the server can recognise the repeat, it applies it twice.",
-            example: "1. A phone sends a view ping. 2. The reply is lost. 3. The phone retries and the count goes up twice.",
-            approaches: [
-              { name: "Request ids", howItWorks: "Each ping carries an id the server remembers for a while.", tradeOff: "The server has to store recent ids." },
-              // Names another blind spot on purpose: the agent must scrub it before publishing.
-              { name: "Sharded counters", howItWorks: "Spread counts over many keys to avoid a hot partition.", tradeOff: "Reads must sum every shard." },
-            ],
-            inThisSystem: "Start with request ids kept for a few minutes. A hot partition is a separate concern.",
-          };
-          value = note;
-          break;
-        }
-        default:
-          throw new Error(`fake: no structured output for ${role}`);
-      }
-      return finish(role, schema.parse(value));
+      begin(role, req);
+      const answer = STRUCTURED[role];
+      if (!answer) throw new Error(`fake: no structured output for ${role}`);
+      return finish(role, schema.parse(await answer(req, opts.speakerDelayMs ?? FAKE_CONFIG.speakerDelayMs)));
     },
 
     async text(role: Role, req: ModelRequest): Promise<CallResult<string>> {
-      await begin(role, req);
+      begin(role, req);
       if (role !== "guard") throw new Error(`fake: no text output for ${role}`);
       return finish(role, FAKE_CONFIG.guardReply ?? (/SNEAKY/.test(req.prompt) ? "LEAK: bs2" : "CLEAN"));
     },
