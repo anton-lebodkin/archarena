@@ -4,7 +4,7 @@ import { DebateFeed } from "./components/DebateFeed";
 import { DebriefPanel } from "./components/DebriefPanel";
 import { DecisionBoard } from "./components/DecisionBoard";
 import { Setup } from "./components/Setup";
-import { documentTitle, hintStatus, meetingIdFromPath, newMeetingId } from "./feed";
+import { documentTitle, hintStatus, meetingIdFromPath, newMeetingId, PHASE_LABELS } from "./feed";
 import { useMeeting, useQuota } from "./useMeeting";
 
 export function App() {
@@ -28,13 +28,6 @@ export function App() {
 
   return <Meeting key={meetingId} meetingId={meetingId} onNewMeeting={startNew} />;
 }
-
-const PHASE_LABEL = {
-  setup: "Setting up",
-  debating: "Debating",
-  awaiting_user: "Your turn",
-  debrief: "Debrief",
-} as const;
 
 function Meeting({ meetingId, onNewMeeting }: { meetingId: string; onNewMeeting: () => void }) {
   const { state, synced, messages, revealQueue, connected, error, dismissError, notices, announcement, actions } =
@@ -68,7 +61,7 @@ function Meeting({ meetingId, onNewMeeting }: { meetingId: string; onNewMeeting:
         </a>
         {state.title && state.phase !== "setup" && <h1 className="meeting-title">{state.title}</h1>}
         <div className="topbar-right">
-          {state.phase !== "setup" && <span className={`phase phase-${state.phase}`}>{PHASE_LABEL[state.phase]}</span>}
+          {state.phase !== "setup" && <span className={`phase phase-${state.phase}`}>{PHASE_LABELS[state.phase]}</span>}
           <span
             className={`conn ${connected ? "on" : "off"}`}
             role="img"

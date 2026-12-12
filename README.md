@@ -167,17 +167,20 @@ Other findings:
 |---|---|
 | `wrangler.jsonc` | Durable Objects + SQLite migrations, AI binding, assets, limits, observability |
 | `src/index.ts` | Routing: meeting ids and origins checked, `/api/quota` |
-| `src/agent.ts` | `MeetingRoomAgent`: meeting flow, private tables, callable methods, budgets |
+| `src/agent.ts` | `MeetingRoomAgent`: lifecycle, callable methods, the debate loop, queued tasks, budgets |
+| `src/meeting.ts` | The meeting's rules as pure functions: who a speaker answers, hint targets, write-up scrubbing, crediting, the public debrief |
+| `src/store.ts` | Every query on the meeting's private SQLite tables; migrations as data |
 | `src/budget.ts` | `DailyBudget`: app-wide meetings and neurons per UTC day |
 | `src/limits.ts` | The four limits and their defaults |
 | `src/prompts.ts` | Scenario, persona, guard, judge, hint, write-up and debrief prompts |
 | `src/schemas.ts` | Zod schemas, public state and event types, topic presets |
 | `src/models.ts` | Model routing, per-role timeouts and retries, JSON-mode fallback, usage reporting, friendly errors |
-| `src/moderator.ts` | Turn order, tension, pauses, phases |
-| `src/guardrail.ts` | Leak-term matcher, guard reply parser, blueprint audit |
+| `src/moderator.ts` | Turn order, tension, pauses, phases: a transition table read by `reduce` |
+| `src/guardrail.ts` | The spoiler check (leak-term matcher, then the guard model), guard reply parser, blueprint audit |
 | `src/judge.ts` | Verdict validation, progress score |
 | `src/fakes.ts` | Scripted models for tests and `dev:fake` |
-| `src/client/` | React UI: setup, debate feed, write-up cards, composer with voice input (`dictation.ts`), Decision Board, debrief; pure helpers in `feed.ts` |
+| `src/async.ts`, `src/sql.ts`, `src/text.ts` | Small shared helpers: `settle`, `sleep`, `waitFor`, `retryUntil`; the SQL query helper; text matching and sentence limits |
+| `src/client/` | React UI: setup, debate feed, write-up cards, composer with voice input (`dictation.ts`), Decision Board, debrief; pure helpers in `feed.ts`, browser helpers in `dom.ts` |
 | `test/` | Unit and agent tests (Workers Vitest integration) |
 | `eval/` | Live model evaluation |
 

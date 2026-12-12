@@ -1,9 +1,20 @@
 import { useRef, useState } from "react";
+import { isOpen } from "../../moderator";
 import type { Phase } from "../../schemas";
 import { useDictation } from "../dictation";
 
 /** Joins dictated words onto what was already typed. */
 const joinText = (base: string, spoken: string) => (base && spoken ? `${base.replace(/\s+$/, "")} ${spoken}` : base || spoken);
+
+const placeholder = (listening: boolean, phase: Phase): string =>
+  listening
+    ? "Listening… say your point, then press the mic again to stop."
+    : phase === "awaiting_user"
+      ? "The floor is yours. Point out a flaw, ask a hard question, or propose a compromise."
+      : "Type to cut in. Sending interrupts whoever is talking.";
+
+const hintLabel = ({ pending, left }: { pending: boolean; left: number }): string =>
+  pending ? "Thinking of a hint…" : left > 0 ? `💡 Hint (${left} left)` : "No hints left";
 
 function MicIcon() {
   return (
@@ -36,7 +47,7 @@ export function Composer({
   /** What was in the box when dictation started; spoken words are added after it. */
   const base = useRef("");
   const dictation = useDictation(({ final, interim }) => setText(joinText(base.current, `${final} ${interim}`.trim())));
-  const open = phase === "debating" || phase === "awaiting_user";
+  const open = isOpen(phase);
   const canSend = open && text.trim().length > 0;
 
   const send = async () => {
@@ -50,10 +61,7 @@ export function Composer({
   };
 
   const toggleDictation = () => {
-    if (dictation.listening) {
-      dictation.stop();
-      return;
-    }
+    if (dictation.listening) return dictation.stop();
     base.current = text;
     dictation.start();
   };
@@ -78,13 +86,7 @@ export function Composer({
                 void send();
               }
             }}
-            placeholder={
-              dictation.listening
-                ? "Listening… say your point, then press the mic again to stop."
-                : phase === "awaiting_user"
-                  ? "The floor is yours. Point out a flaw, ask a hard question, or propose a compromise."
-                  : "Type to cut in. Sending interrupts whoever is talking."
-            }
+            placeholder={placeholder(dictation.listening, phase)}
             aria-label="Your message"
           />
           {dictation.supported && (
@@ -118,7 +120,7 @@ export function Composer({
             disabled={!hint.available}
             title="A nudge toward a blind spot you haven't found. Each hint lowers what that blind spot is worth."
           >
-            {hint.pending ? "Thinking of a hint…" : hint.left > 0 ? `💡 Hint (${hint.left} left)` : "No hints left"}
+            {hintLabel(hint)}
           </button>
           <button
             className="ghost"

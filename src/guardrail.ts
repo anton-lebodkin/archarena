@@ -1,4 +1,7 @@
-import type { BlindSpot, ScenarioBlueprint } from "./schemas";
+import { retryUntil } from "./async";
+import type { ModelClient } from "./models";
+import { guardPrompt } from "./prompts";
+import { SPEAKER_ROLES, type BlindSpot, type ScenarioBlueprint } from "./schemas";
 import { normalize } from "./text";
 
 /** Regenerations allowed after a speaker turn leaks; after that the moderator speaks instead. */
@@ -7,20 +10,19 @@ export const MAX_REGENERATIONS = 2;
 type SpotTerms = Pick<BlindSpot, "id" | "concept" | "leakTerms">;
 
 /** Every phrase that counts as hinting at a blind spot: its leak terms plus its short name. */
-function termsFor(spot: SpotTerms): string[] {
-  const terms = [...spot.leakTerms];
-  if (spot.concept.split(/\s+/).length <= 4) terms.push(spot.concept);
-  return terms
+const termsFor = (spot: SpotTerms): string[] =>
+  [...spot.leakTerms, ...(spot.concept.split(/\s+/).length <= 4 ? [spot.concept] : [])]
     .map(normalize)
     .filter((t) => t.length >= 3);
-}
 
-function variants(term: string): string[] {
-  const out = [term, `${term}s`, `${term}es`];
-  if (term.endsWith("y")) out.push(`${term.slice(0, -1)}ies`);
-  if (term.endsWith("s")) out.push(term.slice(0, -1));
-  return out;
-}
+/** Plural and singular spellings of a term. */
+const variants = (term: string): string[] => [
+  term,
+  `${term}s`,
+  `${term}es`,
+  ...(term.endsWith("y") ? [`${term.slice(0, -1)}ies`] : []),
+  ...(term.endsWith("s") ? [term.slice(0, -1)] : []),
+];
 
 /**
  * The free first pass: plain phrase matching, run before any model check.
@@ -28,14 +30,9 @@ function variants(term: string): string[] {
  */
 export function findLeakTerms(text: string, spots: SpotTerms[]): string[] {
   const haystack = ` ${normalize(text)} `;
-  const hits: string[] = [];
-  for (const spot of spots) {
-    const found = termsFor(spot).some((term) =>
-      variants(term).some((v) => haystack.includes(` ${v} `)),
-    );
-    if (found) hits.push(spot.id);
-  }
-  return hits;
+  return spots
+    .filter((spot) => termsFor(spot).some((term) => variants(term).some((v) => haystack.includes(` ${v} `))))
+    .map((spot) => spot.id);
 }
 
 /**
@@ -43,17 +40,27 @@ export function findLeakTerms(text: string, spots: SpotTerms[]): string[] {
  * `LEAK: bs1, bs2`. Returns null when the reply can't be read, which the
  * caller treats as a leak (the check fails closed).
  */
-export function parseGuardReply(
-  reply: string,
-  validIds: string[],
-): { leak: boolean; ids: string[] } | null {
+export function parseGuardReply(reply: string, validIds: string[]): { leak: boolean; ids: string[] } | null {
   // Whichever verdict word comes first decides; ids are read from the same line.
   const m = reply.match(/\b(LEAK|CLEAN)\b/i);
   if (!m || m.index === undefined) return null;
   if (m[1]!.toUpperCase() === "CLEAN") return { leak: false, ids: [] };
   const line = reply.slice(m.index + m[0].length).split("\n")[0] ?? "";
-  const ids = validIds.filter((id) => new RegExp(`\\b${id}\\b`, "i").test(line));
-  return { leak: true, ids };
+  return { leak: true, ids: validIds.filter((id) => new RegExp(`\\b${id}\\b`, "i").test(line)) };
+}
+
+export type GuardVerdict = { leak: boolean; ids: string[]; source: "terms" | "model" | "model_unreadable" };
+
+/** Free phrase match first; the guard model only runs when that finds nothing. Fails closed. */
+export async function guard(models: ModelClient, text: string, spots: BlindSpot[], signal: AbortSignal): Promise<GuardVerdict> {
+  if (spots.length === 0) return { leak: false, ids: [], source: "terms" };
+  const termHits = findLeakTerms(text, spots);
+  if (termHits.length > 0) return { leak: true, ids: termHits, source: "terms" };
+
+  const ids = spots.map((s) => s.id);
+  const ask = async () => parseGuardReply((await models.text("guard", { ...guardPrompt(spots, text), abortSignal: signal })).value, ids);
+  const reply = await retryUntil(2, ask, (parsed) => (parsed ? null : "unreadable"));
+  return reply ? { ...reply, source: "model" } : { leak: true, ids: [], source: "model_unreadable" };
 }
 
 /**
@@ -61,20 +68,16 @@ export function parseGuardReply(
  * don't already give a blind spot away. Returns a description of each problem.
  */
 export function auditBlueprint(bp: ScenarioBlueprint): string[] {
-  const problems: string[] = [];
   const spots = bp.targetBlindSpots;
   const visible: Array<[string, string]> = [
     ["title", bp.title],
     ["publicBrief", bp.publicBrief],
+    ...SPEAKER_ROLES.flatMap((role): Array<[string, string]> => [
+      [`${role}.stance`, bp.personaCards[role].stance],
+      [`${role}.focusAreas`, bp.personaCards[role].focusAreas.join(". ")],
+    ]),
   ];
-  for (const role of ["pragmatist", "overengineer", "sre"] as const) {
-    const card = bp.personaCards[role];
-    visible.push([`${role}.stance`, card.stance], [`${role}.focusAreas`, card.focusAreas.join(". ")]);
-  }
-  for (const [field, text] of visible) {
-    for (const id of findLeakTerms(text, spots)) problems.push(`${field} hints at ${id}`);
-  }
-  const ids = new Set(spots.map((s) => s.id));
-  if (ids.size !== spots.length) problems.push("blind spot ids are not unique");
-  return problems;
+  const leaks = visible.flatMap(([field, text]) => findLeakTerms(text, spots).map((id) => `${field} hints at ${id}`));
+  const unique = new Set(spots.map((s) => s.id)).size === spots.length;
+  return unique ? leaks : [...leaks, "blind spot ids are not unique"];
 }
