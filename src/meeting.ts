@@ -20,8 +20,9 @@ import {
 import { dropSentences, limitSentences, normalize } from "./text";
 
 /**
- * The rules of a meeting as pure functions: no storage, no models, no clock.
- * The agent reads its tables, calls these, and writes back what they return.
+ * The rules of a meeting as pure functions: no storage, no models, no clock,
+ * no randomness (ids are passed in). The agent reads its tables, calls these,
+ * and writes back what they return.
  */
 
 /** Hints per blind spot: a gentle nudge, then a pointed question. */
@@ -93,10 +94,11 @@ export function credit(
   accepted: AcceptedVerdict,
   bp: ScenarioBlueprint,
   hints: Record<string, number>,
+  newId: () => string,
 ): Pick<PublicMeetingState, "uncovered" | "decisions" | "progressScore"> {
   const concept = (id: string) => bp.targetBlindSpots.find((s) => s.id === id)?.concept ?? id;
   const uncovered = [...state.uncovered, ...accepted.uncoveredIds.map((id) => ({ id, concept: concept(id), hints: hints[id] ?? 0 }))];
-  const decisions = [...state.decisions, ...accepted.decisions.map((d) => ({ id: crypto.randomUUID(), ...d }))];
+  const decisions = [...state.decisions, ...accepted.decisions.map((d) => ({ id: newId(), ...d }))];
   return { uncovered, decisions, progressScore: progressScore(uncovered, bp.targetBlindSpots.length, decisions.length) };
 }
 

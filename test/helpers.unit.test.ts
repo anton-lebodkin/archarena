@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ZodError, z } from "zod";
+import { retryUntil, settle, sleep, waitFor } from "../src/async";
 import {
   documentTitle,
   finishReveal,
@@ -197,5 +198,46 @@ describe("coaching helpers", () => {
     const old = { id: "a", seq: 1, speaker: "sre", content: "x", attack: "y", ts: 0 };
     const parsed = parseServerEvent(JSON.stringify({ type: "archarena:turn", message: old }));
     expect(parsed?.message).toMatchObject({ kind: "say", replyTo: null, note: null });
+  });
+});
+
+describe("async helpers", () => {
+  it("settle catches a throw that happens before any promise exists, and a rejection", async () => {
+    const thrown = await settle(() => {
+      throw new Error("too early");
+    });
+    expect(thrown).toMatchObject({ ok: false, error: new Error("too early") });
+    expect(await settle(() => Promise.reject(new Error("late")))).toMatchObject({ ok: false });
+    expect(await settle(() => Promise.resolve(3))).toEqual({ ok: true, value: 3 });
+  });
+
+  it("sleep leaves no abort listener behind once it resolves", async () => {
+    const controller = new AbortController();
+    let listeners = 0;
+    const { signal } = controller;
+    const add = signal.addEventListener.bind(signal);
+    const remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = (...args: Parameters<typeof add>) => (listeners++, add(...args));
+    signal.removeEventListener = (...args: Parameters<typeof remove>) => (listeners--, remove(...args));
+    await sleep(1, signal);
+    await sleep(1, signal);
+    expect(listeners).toBe(0);
+  });
+
+  it("sleep and waitFor reject when aborted; waitFor gives up quietly on timeout", async () => {
+    const controller = new AbortController();
+    const pending = sleep(10_000, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    await expect(waitFor(() => false, { timeoutMs: 30, everyMs: 5 })).resolves.toBeUndefined();
+    await expect(waitFor(() => false, { timeoutMs: 1000, signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("retryUntil tells each new draft what was wrong, and gives up after the last try", async () => {
+    const seen: Array<string | undefined> = [];
+    const draft = async (problem?: string) => (seen.push(problem), seen.length);
+    expect(await retryUntil(3, draft, (n) => (n < 3 ? `draft ${n} was bad` : null))).toBe(3);
+    expect(seen).toEqual([undefined, "draft 1 was bad", "draft 2 was bad"]);
+    expect(await retryUntil(2, draft, () => "always bad")).toBeNull();
   });
 });

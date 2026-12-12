@@ -95,8 +95,8 @@ export interface NewMessage {
 }
 
 /** A meeting's private tables. Every query the agent runs lives here. */
-export function createStore(db: SqlStorage) {
-  const all = rows(db);
+export function createStore(storage: DurableObjectStorage) {
+  const all = rows(storage.sql);
   const count = (query: string, ...params: SqlStorageValue[]) => all<{ n: number }>(query, ...params)[0]?.n ?? 0;
 
   const getMeta = <T>(key: string): T | null => {
@@ -110,10 +110,13 @@ export function createStore(db: SqlStorage) {
     migrate(): void {
       all("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       const from = getMeta<number>("schema_version") ?? 0;
-      MIGRATIONS.slice(from).forEach((step, i) => {
-        step.forEach((statement) => all(statement));
-        setMeta("schema_version", from + i + 1);
-      });
+      // Each step and its version bump commit together: a step that fails halfway leaves nothing to trip over next time.
+      MIGRATIONS.slice(from).forEach((step, i) =>
+        storage.transactionSync(() => {
+          step.forEach((statement) => all(statement));
+          setMeta("schema_version", from + i + 1);
+        }),
+      );
     },
 
     getMeta,

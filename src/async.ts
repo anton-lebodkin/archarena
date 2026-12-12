@@ -2,28 +2,34 @@
 
 export type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
 
-/** A promise's outcome as a value, so a failure can be handled without try/catch. */
-export const settle = <T>(promise: PromiseLike<T>): Promise<Settled<T>> =>
-  Promise.resolve(promise).then(
-    (value) => ({ ok: true, value }),
-    (error: unknown) => ({ ok: false, error }),
-  );
+/**
+ * Runs `run` and returns its outcome as a value, so a failure can be handled
+ * without try/catch. It takes a function, not a promise, so a throw while the
+ * call is being set up is caught too.
+ */
+export async function settle<T>(run: () => PromiseLike<T> | T): Promise<Settled<T>> {
+  try {
+    return { ok: true, value: await run() };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
 
 const abortReason = (signal: AbortSignal): unknown => signal.reason ?? new DOMException("Aborted", "AbortError");
 
-/** Resolves after `ms`; rejects as soon as `signal` aborts. */
+/** Resolves after `ms`; rejects as soon as `signal` aborts. Leaves no listener behind either way. */
 export const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(abortReason(signal));
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        reject(abortReason(signal));
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortReason(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 
 /** Polls until `done()` holds or `timeoutMs` passes. Giving up is not an error; an abort is. */
