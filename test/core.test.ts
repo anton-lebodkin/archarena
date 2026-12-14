@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { auditBlueprint, findLeakTerms, parseGuardReply } from "../src/guardrail";
+import { auditBlueprint, dropLeakyFocusAreas, findLeakTerms, parseGuardReply } from "../src/guardrail";
 import { acceptJudgeVerdict, progressScore } from "../src/judge";
 import { INITIAL_MODERATOR, nextSpeaker, reduce, type ModeratorState } from "../src/moderator";
 import { ScenarioBlueprintSchema, SpeakerTurnSchema } from "../src/schemas";
-import { cleanTitle, extractJsonObject, limitSentences, quoteAppearsIn } from "../src/text";
+import { cleanLead, cleanTitle, extractJsonObject, limitSentences, limitWords, quoteAppearsIn } from "../src/text";
+import { guardPrompt } from "../src/prompts";
 import { FAKE_BLUEPRINT } from "../src/fakes";
+import { tidyTurn } from "../src/meeting";
 
 describe("moderator", () => {
   const start = () => reduce(INITIAL_MODERATOR, { type: "start" });
@@ -107,6 +109,14 @@ describe("leak-term matcher", () => {
   it("returns nothing for clean text", () => {
     expect(findLeakTerms("Ship a monolith with Postgres and a REST API.", spots)).toEqual([]);
   });
+
+  it("doesn't count a term the trainee used in the message being answered", () => {
+    const reply = "You're right that a hot key on a viral video would melt one shard.";
+    expect(findLeakTerms(reply, spots)).toEqual(["bs2"]);
+    expect(findLeakTerms(reply, spots, "What happens to the hot key when a video goes viral?")).toEqual([]);
+    // A term of a different blind spot still counts.
+    expect(findLeakTerms(`${reply} And we need an idempotency key.`, spots, "What about hot keys?")).toEqual(["bs1"]);
+  });
 });
 
 describe("guard reply parser", () => {
@@ -124,6 +134,18 @@ describe("guard reply parser", () => {
   });
 });
 
+describe("guard prompt", () => {
+  const spots = FAKE_BLUEPRINT.targetBlindSpots;
+  it("shows the guard what the trainee said, and only judges what the line adds", () => {
+    const { system, prompt } = guardPrompt(spots, "Fair point about resends.", "Clients resend after one second.");
+    expect(prompt).toContain("Clients resend after one second.");
+    expect(system).toMatch(/Answering or repeating what the trainee said never counts/);
+  });
+  it("leaves the trainee's words out for a line that answers another speaker", () => {
+    expect(guardPrompt(spots, "Kafka is overkill.").prompt).not.toContain("trainee just said");
+  });
+});
+
 describe("blueprint audit", () => {
   it("the test fixture is valid and clean", () => {
     expect(ScenarioBlueprintSchema.parse(FAKE_BLUEPRINT)).toBeTruthy();
@@ -133,6 +155,38 @@ describe("blueprint audit", () => {
   it("flags a brief that gives a blind spot away", () => {
     const bad = { ...FAKE_BLUEPRINT, publicBrief: `${FAKE_BLUEPRINT.publicBrief} Make sure to handle hot partitions.` };
     expect(auditBlueprint(bad)).toContain("publicBrief hints at bs2");
+  });
+
+  it("drops a leaky focus area instead of rejecting the blueprint", () => {
+    const sre = FAKE_BLUEPRINT.personaCards.sre;
+    const leaky = { ...FAKE_BLUEPRINT, personaCards: { ...FAKE_BLUEPRINT.personaCards, sre: { ...sre, focusAreas: [...sre.focusAreas, "regional failover drills"] } } };
+    expect(auditBlueprint(leaky)).toContain("sre.focusAreas hints at bs3");
+    const repaired = dropLeakyFocusAreas(leaky);
+    expect(repaired.personaCards.sre.focusAreas).toEqual(sre.focusAreas);
+    expect(auditBlueprint(repaired)).toEqual([]);
+  });
+
+  it("keeps a persona's focus areas when every one leaks, so the audit still rejects it", () => {
+    const allLeaky = { ...FAKE_BLUEPRINT, personaCards: { ...FAKE_BLUEPRINT.personaCards, sre: { ...FAKE_BLUEPRINT.personaCards.sre, focusAreas: ["failover", "hot partitions"] } } };
+    expect(dropLeakyFocusAreas(allLeaky).personaCards.sre.focusAreas).toEqual(["failover", "hot partitions"]);
+    expect(auditBlueprint(dropLeakyFocusAreas(allLeaky)).length).toBeGreaterThan(0);
+  });
+
+  it("cuts a run-on line at a clause break inside the word limit", () => {
+    const runOn =
+      "I agree that the increment needs to be atomic, but I'm concerned that even with this fix the system may still fail if we don't have monitoring, alerting and a runbook in place, and I think we should prioritize designing failure detection before anything else because outages cost more than lost counts";
+    const cut = limitWords(runOn, 30);
+    expect(cut.split(/\s+/).length).toBeLessThanOrEqual(30);
+    expect(cut).toMatch(/\.$/);
+    expect(cut.startsWith("I agree that the increment needs to be atomic")).toBe(true);
+    expect(limitWords("Short and sweet.", 30)).toBe("Short and sweet.");
+  });
+
+  it("strips stray punctuation before a brief or a speaker's line", () => {
+    expect(cleanLead(": We are building a whiteboard.")).toBe("We are building a whiteboard.");
+    // Seen in a real meeting: the Over-Engineer's line arrived as ": You're highlighting...".
+    const turn = tidyTurn({ reaction: ": You're highlighting lost updates.", proposal: "- Use a queue.", intentionalFlaw: "x" }, true);
+    expect([turn.reaction, turn.proposal]).toEqual(["You're highlighting lost updates.", "Use a queue."]);
   });
 });
 

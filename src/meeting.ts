@@ -17,7 +17,7 @@ import {
   type SpeakerTurn,
   type UsageTotals,
 } from "./schemas";
-import { dropSentences, limitSentences, normalize } from "./text";
+import { cleanLead, dropSentences, limitSentences, limitWords, normalize } from "./text";
 
 /**
  * The rules of a meeting as pure functions: no storage, no models, no clock,
@@ -31,10 +31,13 @@ export const HINTS_PER_SPOT = 2;
 /** One speaker turn as it is shown and stored: the reaction, then the proposal. */
 export const spokenText = (turn: SpeakerTurn): string => [turn.reaction, turn.proposal].filter(Boolean).join(" ");
 
+/** Words allowed in each part of a turn: about what two plain sentences take. */
+export const TURN_WORDS = { reaction: 55, proposal: 45 } as const;
+
 /** Models ignore length rules often enough that code enforces them. The opener has nothing to react to. */
 export const tidyTurn = (turn: SpeakerTurn, answering: boolean): SpeakerTurn => ({
-  reaction: answering ? limitSentences(turn.reaction, 2) : "",
-  proposal: limitSentences(turn.proposal, 2),
+  reaction: answering ? limitWords(limitSentences(cleanLead(turn.reaction), 2), TURN_WORDS.reaction) : "",
+  proposal: limitWords(limitSentences(cleanLead(turn.proposal), 2), TURN_WORDS.proposal),
   intentionalFlaw: turn.intentionalFlaw.trim(),
 });
 

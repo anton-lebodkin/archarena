@@ -13,7 +13,8 @@ export default {
     if (url.pathname === "/api/quota") {
       if (request.method !== "GET") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET" } });
       const quota = await env.DailyBudget.getByName("global").status(limitsFrom(env));
-      return Response.json(quota, { headers: { "Cache-Control": "no-store" } });
+      const fakeModels = String(env.USE_FAKE_MODELS) === "true";
+      return Response.json({ ...quota, fakeModels }, { headers: { "Cache-Control": "no-store" } });
     }
 
     // /agents/meeting-room-agent/<meeting id> goes to that meeting's agent; the

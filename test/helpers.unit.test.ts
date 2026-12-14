@@ -6,6 +6,7 @@ import {
   finishReveal,
   hintStatus,
   isNearBottom,
+  keepsFollowing,
   meetingIdFromPath,
   newCredits,
   newMeetingId,
@@ -132,6 +133,15 @@ describe("meeting view helpers", () => {
   it("follows new text only near the bottom", () => {
     expect(isNearBottom({ scrollTop: 920, clientHeight: 400, scrollHeight: 1_400 })).toBe(true);
     expect(isNearBottom({ scrollTop: 0, clientHeight: 400, scrollHeight: 1_400 })).toBe(false);
+  });
+
+  it("keeps following when a long write-up lands before the scroll event of its own jump", () => {
+    // The feed jumped from 0 to 62; by the time the event fires, the page is 1,123 px tall.
+    expect(keepsFollowing(true, 0, { scrollTop: 62, clientHeight: 424, scrollHeight: 1_123 })).toBe(true);
+    // Scrolling up, away from the bottom, stops following; coming back to the bottom resumes it.
+    expect(keepsFollowing(true, 600, { scrollTop: 300, clientHeight: 424, scrollHeight: 1_123 })).toBe(false);
+    expect(keepsFollowing(false, 300, { scrollTop: 500, clientHeight: 424, scrollHeight: 1_123 })).toBe(false);
+    expect(keepsFollowing(false, 500, { scrollTop: 699, clientHeight: 424, scrollHeight: 1_123 })).toBe(true);
   });
 
   it("announces only what the judge newly credited", () => {

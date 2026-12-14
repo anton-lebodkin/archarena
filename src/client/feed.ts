@@ -40,8 +40,18 @@ export function visibleMessages(messages: PublicMessage[], queue: string[]): Pub
 /** How close to the bottom (in px) still counts as "reading the latest", so new text keeps the view pinned. */
 export const STICK_THRESHOLD_PX = 80;
 
-export const isNearBottom = (el: { scrollTop: number; clientHeight: number; scrollHeight: number }): boolean =>
-  el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_THRESHOLD_PX;
+type ScrollBox = { scrollTop: number; clientHeight: number; scrollHeight: number };
+
+export const isNearBottom = (el: ScrollBox): boolean => el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_THRESHOLD_PX;
+
+/**
+ * Whether the feed keeps following new text after a scroll event. Only scrolling
+ * up, away from the bottom, stops it. A scroll that moves down is the feed's own
+ * jump to the latest or the reader coming back, even when more text has arrived
+ * by the time the event fires and the bottom looks far away.
+ */
+export const keepsFollowing = (following: boolean, previousTop: number, el: ScrollBox): boolean =>
+  isNearBottom(el) || (following && el.scrollTop >= previousTop);
 
 export interface Notice {
   id: string;

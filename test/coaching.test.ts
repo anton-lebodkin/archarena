@@ -91,6 +91,20 @@ describe("speakers answer you", () => {
     client.close();
   });
 
+  it("can answer your point in your own words even when the judge didn't credit it", async () => {
+    FAKE_CONFIG.failingRoles = ["judge"];
+    const client = await openMeeting();
+    FAKE_CONFIG.speakerLines = ["You're right to worry about a hot partition on one viral video; let's measure it first."];
+    const sreCalls = () => FAKE_CONFIG.calls.filter((c) => c.role === "speaker" && c.tag === "sre").length;
+    await client.call("sendUserMessage", "What happens to the hot partition when one video goes viral?");
+    await roundDone(client);
+    expect(client.state!.uncovered).toEqual([]);
+    const sre = client.turns().filter((t) => t.speaker === "sre").at(-1)!;
+    expect(sre.content).toContain("hot partition on one viral video");
+    expect(sreCalls()).toBe(1);
+    client.close();
+  });
+
   it("still regenerates a draft about a blind spot you haven't found", async () => {
     const client = await openMeeting();
     FAKE_CONFIG.speakerLines = ["Shard by video id, though a hot partition from one viral video could melt a node."];

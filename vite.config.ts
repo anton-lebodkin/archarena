@@ -21,7 +21,8 @@ export default defineConfig({
       fake
         ? {
             remoteBindings: false,
-            config: (c) => ({ vars: { ...c.vars, USE_FAKE_MODELS: "true", FAKE_SPEAKER_DELAY_MS: "1400" } }),
+            // Fake meetings cost nothing, so the daily limit on meetings is lifted.
+            config: (c) => ({ vars: { ...c.vars, USE_FAKE_MODELS: "true", FAKE_SPEAKER_DELAY_MS: "1400", DAILY_MEETING_LIMIT: "1000" } }),
           }
         : {},
     ),

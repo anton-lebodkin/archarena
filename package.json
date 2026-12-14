@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "version": "0.1.0",
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
   "scripts": {
     "dev": "vite dev",
     "dev:fake": "ARCHARENA_FAKE=1 vite dev",
@@ -13,7 +16,12 @@
     "types": "wrangler types",
     "test": "vitest run",
     "eval:live": "vitest run --config vitest.eval.config.ts eval/live.eval.ts",
-    "eval:judge": "vitest run --config vitest.eval.config.ts eval/judge.eval.ts"
+    "eval:judge": "vitest run --config vitest.eval.config.ts eval/judge.eval.ts",
+    "eval:blueprint": "vitest run --config vitest.eval.config.ts eval/blueprint.eval.ts",
+    "eval:guard": "vitest run --config vitest.eval.config.ts eval/guard.eval.ts",
+    "media": "tsx scripts/record-media.ts",
+    "docs:diagram": "tsx scripts/update-docs.ts",
+    "docs:check": "tsx scripts/check-docs.ts"
   },
   "dependencies": {
     "@ai-sdk/provider": "4.0.40",
@@ -28,9 +36,15 @@
     "@babel/core": "8.1.5",
     "@cloudflare/vite-plugin": "1.72.1",
     "@cloudflare/vitest-plugin": "1.11.0",
+    "@types/node": "22.20.8",
+    "@types/pngjs": "6.0.5",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
+    "gifenc": "1.0.3",
+    "playwright": "1.66.0",
+    "pngjs": "7.0.0",
+    "tsx": "4.23.15",
     "typescript": "6.0.3",
     "vite": "8.4.2",
     "vitest": "4.1.12",

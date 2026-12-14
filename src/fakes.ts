@@ -119,13 +119,24 @@ function fakeVerdict(userText: string): JudgeVerdict {
   return { uncovered, decisions };
 }
 
+/** Each persona's scripted reaction, to the trainee or to another engineer. None names a blind spot. */
+const REACTIONS: Record<SpeakerRole, { toTrainee: string; toEngineer: string }> = {
+  pragmatist: { toTrainee: "Fair, that would bite us in the first week.", toEngineer: "That's a lot of moving parts for two engineers." },
+  overengineer: { toTrainee: "Good catch, and it's why we need a real pipeline.", toEngineer: "I hear the point, but it won't survive the first big launch." },
+  sre: { toTrainee: "Agreed, and today we wouldn't even see it happen.", toEngineer: "Neither plan says how we'd know when it breaks." },
+};
+
 function fakeTurn(speaker: SpeakerRole, prompt: string): SpeakerTurn {
   const leaking = FAKE_CONFIG.leakingSpeakerCalls > 0;
   if (leaking) FAKE_CONFIG.leakingSpeakerCalls--;
   const scripted = FAKE_CONFIG.speakerLines.shift();
   const options = PROPOSALS[speaker];
   return {
-    reaction: /You are opening the meeting/.test(prompt) ? "" : "I hear the point, but it adds work we can't staff.",
+    reaction: /You are opening the meeting/.test(prompt)
+      ? ""
+      : /The point you must answer, from Trainee/.test(prompt)
+        ? REACTIONS[speaker].toTrainee
+        : REACTIONS[speaker].toEngineer,
     proposal: leaking
       ? "Shard by video id, but a hot partition from one viral video could melt a node."
       : (scripted ?? options[speakerCall++ % options.length] ?? options[0]!),
@@ -138,7 +149,11 @@ const FAKE_DEBRIEF: Debrief = {
   criticalThinking: { score: 4, comment: "You questioned the write path early." },
   tradeOffReasoning: { score: 3, comment: "You named costs but not alternatives." },
   communicationClarity: { score: 4, comment: "Short and specific." },
-  missedExplanations: FAKE_BLUEPRINT.targetBlindSpots.map((s) => ({ blindSpotId: s.id, whyItMatters: `Why ${s.id} matters.` })),
+  missedExplanations: [
+    { blindSpotId: "bs1", whyItMatters: "Every retried ping counts again, so the numbers creators and advertisers see drift upward." },
+    { blindSpotId: "bs2", whyItMatters: "One viral video can saturate the shard that also serves thousands of other videos." },
+    { blindSpotId: "bs3", whyItMatters: "Views held in memory vanish on a crash, and nobody notices until creators complain." },
+  ],
   strongestMoment: "Asking what happens when a client retries.",
   nextTimeTry: ["Ask about failure modes before scale."],
 };

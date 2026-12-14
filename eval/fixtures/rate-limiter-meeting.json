@@ -1,0 +1,196 @@
+{
+  "note": "A real meeting on real models (Dec 12, 2026, topic: Distributed rate limiter): its blueprint and transcript. eval/guard.eval.ts replays the trainee's messages against it.",
+  "blueprint": {
+    "title": "Distributed Rate Limiter",
+    "publicBrief": "We are building a distributed rate limiter to handle 10,000 requests per second from 5,000 clients. The system must ensure that no client exceeds 100 requests per minute. We have a team of 8 engineers and a monthly budget of $50,000. The system will be deployed across 3 regions, each with 2 nodes holding state. The top 10% of keys account for 50% of the traffic. Clients send requests at a steady rate, but may resend a request if they don't receive a response within 1 second. The system must provide a response within 50 ms. Our clients are primarily web applications, and we expect a steady stream of traffic throughout the day, with occasional spikes during peak hours.",
+    "targetBlindSpots": [
+      {
+        "id": "bs1",
+        "concept": "Lost update on concurrent writes",
+        "description": "When two nodes in the same region receive a request for the same key within the same 10 ms, they can both update the rate limit counter before seeing the other's update. The node that updates last overwrites the previous update, causing the rate limiter to allow more requests than intended. The operations team notices that some clients are consistently exceeding their rate limits, despite the system reporting that they are within limits.",
+        "leakTerms": [
+          "concurrent updates",
+          "last writer wins",
+          "inconsistent counters",
+          "eventual consistency"
+        ]
+      },
+      {
+        "id": "bs2",
+        "concept": "Retry storm on node failure",
+        "description": "When a node fails, its clients retry their requests against the other node in the region. If the failed node accounted for a significant portion of the region's traffic, the other node can become overwhelmed with retry requests, causing a spike in latency and potentially leading to a cascade of failures. The development team notices that the system becomes unresponsive for several minutes after a node failure, despite the presence of redundant nodes.",
+        "leakTerms": [
+          "retry cascade",
+          "thundering herd",
+          "node failure amplification",
+          "unbounded retries"
+        ]
+      },
+      {
+        "id": "bs3",
+        "concept": "Clock skew on cross-region requests",
+        "description": "When a client sends requests to nodes in different regions, the nodes' clocks may not be perfectly synchronized. If the clock skew is significant, a node may allow a request that would have been blocked by another node, due to the difference in their clocks. The security team notices that some clients are able to bypass the rate limiter by sending requests to nodes in different regions, despite the system reporting that they are within limits.",
+        "leakTerms": [
+          "clock skew",
+          "cross-region inconsistencies",
+          "time synchronization",
+          "drift tolerance"
+        ]
+      }
+    ],
+    "personaCards": {
+      "pragmatist": {
+        "stance": "We should focus on getting a simple, monolithic rate limiter working first, and then worry about scaling and distribution later.",
+        "focusAreas": [
+          "Choosing the right database for storing rate limit counters",
+          "Implementing a basic REST API for clients to send requests",
+          "Using a simple, synchronous approach to updating rate limit counters."
+        ]
+      },
+      "overengineer": {
+        "stance": "We need to design a highly distributed, microservices-based architecture from the start, with multiple layers of caching and load balancing.",
+        "focusAreas": [
+          "Designing a Kafka-based messaging system for handling requests",
+          "Implementing a multi-region caching layer using Redis",
+          "Using a containerization platform like Docker for deployment."
+        ]
+      },
+      "sre": {
+        "stance": "We need to prioritize the security and reliability of the system, and ensure that it can handle failures and outages without compromising the rate limiter's effectiveness.",
+        "focusAreas": [
+          "Implementing robust authentication and authorization for clients",
+          "Using a failure detection system like Prometheus to monitor node health",
+          "Designing a disaster recovery plan for the system."
+        ]
+      }
+    }
+  },
+  "messages": [
+    {
+      "seq": 1,
+      "speaker": "moderator",
+      "content": "Welcome to the architecture review for \"Distributed Rate Limiter\". Pragmatist, open with a proposal; Over-Engineer, respond.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 2,
+      "speaker": "pragmatist",
+      "content": "I think we should start by implementing a simple, monolithic rate limiter that can handle the required 100 requests per minute per client, and then worry about scaling and distribution later, as this will allow us to test and validate our approach with minimal complexity and cost.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 3,
+      "speaker": "overengineer",
+      "content": "You're suggesting we begin with a monolithic rate limiter to minimize initial complexity and cost, but I'm concerned that this approach will lead to scalability issues when handling 10,000 requests per second from 5,000 clients, as it may not be able to handle the traffic spikes during peak hours. I concede that it may be simpler, but I worry it will fall over at 10x scale, which we are likely to reach quickly given our client base. Let's design a distributed system from the start, incorporating a Kafka-based messaging system to handle the high volume of requests and ensure we can scale to meet the demands of our clients, and then discuss how to allocate our $50,000 monthly budget to support this architecture.",
+      "kind": "say",
+      "replyTo": "pragmatist"
+    },
+    {
+      "seq": 4,
+      "speaker": "moderator",
+      "content": "Let's pause. You've heard both positions. Where is this design weakest?",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 5,
+      "speaker": "user",
+      "content": "Neither plan says where the count lives. State sits in 3 regions with 2 nodes each. If every region counts on its own, a client whose requests spread across regions gets 100 a minute per region, so 300 instead of 100. How do the regions agree on one count inside the 50 ms budget?",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 6,
+      "speaker": "moderator",
+      "content": "The Paranoid SRE is reconsidering their point. Let's keep moving.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 7,
+      "speaker": "moderator",
+      "content": "What happens when two nodes in the same region try to increment the same client\u2019s counter within a few milliseconds of each other?",
+      "kind": "hint",
+      "replyTo": null
+    },
+    {
+      "seq": 8,
+      "speaker": "user",
+      "content": "Answering the hint: if both nodes read the count, check it and then write count plus one as separate steps, two requests a few ms apart both read 99, both pass, and both write 100. Under a burst the client gets well past 100 a minute. The increment and the check need to be one atomic operation on the node that owns the key.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 9,
+      "speaker": "overengineer",
+      "content": ": You're highlighting the issue of lost updates on concurrent writes, where two requests can read the same count and then both write an incremented value, resulting in incorrect counts, and I agree that the increment and check need to be an atomic operation to prevent this. Given that we're handling 10,000 requests per second, I'm concerned that even with atomic operations, our system may still be prone to errors if we don't implement a robust distributed locking mechanism. I think we should explore using a distributed transaction protocol, such as two-phase commit, to ensure that the increment and check operations are executed as a single, atomic unit across all regions.",
+      "kind": "say",
+      "replyTo": "user"
+    },
+    {
+      "seq": 10,
+      "speaker": "moderator",
+      "content": "Blind spot found: Lost update on concurrent writes",
+      "kind": "note",
+      "replyTo": null
+    },
+    {
+      "seq": 11,
+      "speaker": "sre",
+      "content": "You're saying that the current approach to updating the count is vulnerable to lost updates, where multiple requests can read the same count and then write an incorrect incremented value, and I agree that making the increment and check an atomic operation is necessary to prevent this, but I'm concerned that even with this fix, the system may still be susceptible to failures and outages if we don't have a robust monitoring and failure detection system in place, such as Prometheus, to quicklyIdent , I think we should prioritize designing a failure detection system and implementing robust authentication and authorization for clients to ensure the security and reliability of the system, and then revisit the rate limiter implementation with these considerations in mind, and also consider the cost and effort required to implement such a system, which I estimate to be around $10,000 and 2 weeks,",
+      "kind": "say",
+      "replyTo": "user"
+    },
+    {
+      "seq": 12,
+      "speaker": "moderator",
+      "content": "Before we go further: what breaks first when this hits real traffic?",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 13,
+      "speaker": "user",
+      "content": "Two-phase commit across 3 regions blows the 50 ms budget on its own. Different problem though: clients resend after 1 second without a response. If the first request was counted and only the response was slow, the resend is counted again. So a slow node pushes honest clients over 100 and we start rejecting them. Requests need an id so a resend isn't counted twice.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 14,
+      "speaker": "moderator",
+      "content": "The Pragmatist is reconsidering their point. Let's keep moving.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 15,
+      "speaker": "moderator",
+      "content": "The Over-Engineer is reconsidering their point. Let's keep moving.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 16,
+      "speaker": "moderator",
+      "content": "Your turn. Push back on any of them, or propose a compromise we can write down.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 17,
+      "speaker": "user",
+      "content": "Proposal: count per region and sync the regions every second. I'd accept a client getting up to 10% over its limit for a few seconds, because exact global counting needs a cross-region round trip that breaks the 50 ms budget. And watch the hot keys: the top 10% of keys carry half the traffic, so if counters are sharded by key, the nodes holding those keys take half the load while the rest idle.",
+      "kind": "say",
+      "replyTo": null
+    },
+    {
+      "seq": 18,
+      "speaker": "moderator",
+      "content": "Meeting closed. Preparing your debrief.",
+      "kind": "say",
+      "replyTo": null
+    }
+  ]
+}

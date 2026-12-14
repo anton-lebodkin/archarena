@@ -1,7 +1,7 @@
 import { Agent, callable, type Connection } from "agents";
 import type { Reservation } from "./budget";
 import { retryUntil, settle, waitFor, type Settled } from "./async";
-import { auditBlueprint, guard, MAX_REGENERATIONS, type GuardVerdict } from "./guardrail";
+import { auditBlueprint, dropLeakyFocusAreas, guard, MAX_REGENERATIONS, type GuardVerdict } from "./guardrail";
 import { acceptJudgeVerdict } from "./judge";
 import { limitsFrom, type Limits } from "./limits";
 import {
@@ -52,7 +52,7 @@ import {
   type SpeakerTurn,
 } from "./schemas";
 import { createStore, type NewMessage } from "./store";
-import { cleanTitle, limitSentences, overlap, REPEAT_THRESHOLD } from "./text";
+import { cleanLead, cleanTitle, limitSentences, overlap, REPEAT_THRESHOLD } from "./text";
 
 type TurnOutcome =
   | { kind: "turn"; turn: SpeakerTurn; replyTo: Speaker | null; attempts: number; guard: string }
@@ -219,11 +219,12 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
       const draft = async (problems: string[] = []): Promise<ScenarioBlueprint> => {
         const { value } = await this.models.structured("scenario", ScenarioBlueprintSchema, scenarioPrompt(topic, problems));
         // The app assigns the ids; the model's own ids are not trusted.
-        return {
+        return dropLeakyFocusAreas({
           ...value,
           title: cleanTitle(value.title) || topic,
+          publicBrief: cleanLead(value.publicBrief),
           targetBlindSpots: value.targetBlindSpots.map((s, i) => ({ ...s, id: `bs${i + 1}` })),
-        };
+        });
       };
       const leaks = (bp: ScenarioBlueprint) => {
         const problems = auditBlueprint(bp);
@@ -328,6 +329,8 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
     if (!bp) throw new Error("No blueprint");
     const point = pointToAnswer(this.store.recentLines(12));
     const replyTo = point?.speaker ?? null;
+    // Answering you: your own words can't be a spoiler, only what the draft adds to them.
+    const alreadySaid = point?.speaker === "user" ? point.text : "";
     const ownEarlier = this.store.ownLines(speaker, 4);
 
     // Speakers get the public brief, their own card and the blind spots you've already found, never the hidden ones.
@@ -354,8 +357,13 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
         return repeated ? { kind: "turn", turn: repeated, replyTo, attempts: n, guard: guardLog } : { kind: "fallback", attempts: n, guard: guardLog };
       }
       const turn = await draft(retry);
-      const verdict = await this.checkSpoilers(spokenText(turn), bp, signal);
-      if (verdict.leak) return attemptTurn(n + 1, { kind: "leak" }, repeated, [...log, `leak:${verdict.source}:${verdict.ids.join(",")}`]);
+      const verdict = await this.checkSpoilers(spokenText(turn), bp, signal, alreadySaid);
+      if (verdict.leak) {
+        const why = `leak:${verdict.source}:${verdict.ids.join(",")}`;
+        // Kept privately, so a fallback can be traced to the drafts and the verdicts behind it.
+        this.store.addDraft(speaker, n, spokenText(turn), why);
+        return attemptTurn(n + 1, { kind: "leak" }, repeated, [...log, why]);
+      }
       const checked = [...log, `clean:${verdict.source}`];
       const earlier = repeated ? undefined : ownEarlier.find((line) => overlap(turn.proposal, line) >= REPEAT_THRESHOLD);
       if (earlier && n < MAX_REGENERATIONS) return attemptTurn(n + 1, { kind: "repeat", earlier }, turn, [...checked, "repeat"]);
@@ -366,18 +374,19 @@ export class MeetingRoomAgent extends Agent<Env, PublicMeetingState> {
   }
 
   /**
-   * Is this text a spoiler? Only blind spots you haven't found count. If it
+   * Is this text a spoiler? Only blind spots you haven't found count, and only
+   * what the text adds to the message of yours it answers. If it
    * touches one while the judge is still reading your message, wait for the
    * judge: you may have just raised that blind spot yourself, and a speaker
    * should be able to answer you about it.
    */
-  private async checkSpoilers(text: string, bp: ScenarioBlueprint, signal: AbortSignal): Promise<GuardVerdict> {
+  private async checkSpoilers(text: string, bp: ScenarioBlueprint, signal: AbortSignal, alreadySaid: string): Promise<GuardVerdict> {
     const hidden = this.hidden(bp);
-    const verdict = await guard(this.models, text, hidden, signal);
+    const verdict = await guard(this.models, text, hidden, signal, alreadySaid);
     if (!verdict.leak || this.store.pendingJudgements() === 0) return verdict;
     await waitFor(() => this.store.pendingJudgements() === 0, { timeoutMs: JUDGE_WAIT_MS, signal });
     const stillHidden = this.hidden(bp);
-    return stillHidden.length < hidden.length ? guard(this.models, text, stillHidden, signal) : verdict;
+    return stillHidden.length < hidden.length ? guard(this.models, text, stillHidden, signal, alreadySaid) : verdict;
   }
 
   // ---------------------------------------------------------------------------

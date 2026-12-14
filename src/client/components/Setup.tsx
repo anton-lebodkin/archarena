@@ -5,6 +5,13 @@ import { TOPIC_PRESETS, type QuotaStatus } from "../../schemas";
 /** One line on today's shared allowance, or null while it's unknown. */
 export function QuotaLine({ quota }: { quota: QuotaStatus | null }) {
   if (!quota) return null;
+  if (quota.fakeModels) {
+    return (
+      <p className="quota" role="status">
+        Running on scripted fake models: meetings are free and unlimited.
+      </p>
+    );
+  }
   if (quota.exhausted || quota.meetingsLeft <= 0) {
     return (
       <p className="quota quota-out" role="status">

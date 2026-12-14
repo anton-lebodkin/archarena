@@ -1,9 +1,9 @@
 {
-  // Build and test configs, which run in Node.
+  // Build and test configs and the scripts, which run in Node.
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "lib": ["ES2023"],
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "vitest.config.ts", "vitest.eval.config.ts"]
+  "include": ["vite.config.ts", "vitest.config.ts", "vitest.eval.config.ts", "scripts/**/*.ts"]
 }

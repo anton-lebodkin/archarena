@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Typecheck and production build.
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+
+  # A fresh clone with no cache and no Cloudflare account follows the README's
+  # quick start, word for word, then drives a whole fake meeting in a browser.
+  quick-start:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run the commands in the README's quick start
+        run: |
+          sed -n '/^## Quick start/,/^## More/p' README.md | awk '/^```bash/ { f = 1; next } /^```/ { f = 0 } f' > quick-start.sh
+          echo "The quick start says:"; cat quick-start.sh
+          grep -qx 'npm run dev:fake' quick-start.sh
+          grep -q 'http://localhost:5173' README.md
+          while read -r -u 3 cmd; do
+            echo "::group::$cmd"
+            if [ "$cmd" = "npm run dev:fake" ]; then
+              nohup $cmd > dev-server.log 2>&1 &
+              for i in $(seq 90); do curl -sf http://localhost:5173/ > /dev/null && break; sleep 2; done
+              curl -sf http://localhost:5173/ | grep -q '<div id="root">'
+              curl -sf http://localhost:5173/api/quota | tee /dev/stderr | grep -q '"fakeModels":true'
+            else
+              eval "$cmd"
+            fi
+            echo "::endgroup::"
+          done 3< quick-start.sh
+
+      - name: Hold a meeting in a browser (cut in, find a blind spot, end it)
+        run: |
+          npx playwright install --with-deps chromium
+          npm run media -- http://localhost:5173
+
+      - name: Upload the recorded screenshots and GIFs, and the server log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quick-start
+          path: |
+            docs/media
+            dev-server.log
+
+  # Links, anchors, the test titles the docs cite, and Mermaid syntax.
+  # (test/docs.test.ts, in npm test, keeps the moderator diagram in sync with reduce.)
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm i --no-save mermaid@12.4.1
+      - run: npx playwright install --with-deps chromium
+      - run: npm run docs:check
