@@ -40,3 +40,4 @@ npm test
 - [How it works](docs/architecture.md): diagrams of the system, one speaker turn and the moderator; the key decisions and the evidence behind them; the guarantees and the tests that enforce them; the cost of a real meeting.
 - [Running it for real](docs/running.md): real models, deploying, the spending limits, tests and evals.
 - [Evidence](docs/evidence/README.md): the logs and eval outputs the docs are built from.
+- [Prompts](PROMPTS.md): the prompts given to Claude Code while building it, in order.
