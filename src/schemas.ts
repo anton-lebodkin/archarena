@@ -272,6 +272,8 @@ export const QuotaStatusSchema = z.object({
   exhausted: z.boolean(),
   /** The next 00:00 UTC, in epoch milliseconds. */
   resetsAt: z.number(),
+  /** True when the app runs on scripted fake models: meetings cost nothing. */
+  fakeModels: z.boolean().optional(),
 });
 export type QuotaStatus = z.infer<typeof QuotaStatusSchema>;
 

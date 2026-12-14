@@ -1,0 +1,31 @@
+# npm run eval:judge, Dec 12, 2026: gpt-oss-120b judge on 25 messages (14 paraphrased hits, 11 near-misses) across 5 scenarios
+
+ok   views hit: retries: want [bs1] got [bs1]
+ok   views hit: viral key: want [bs2] got [bs2]
+ok   views hit: unflushed batch: want [bs3] got [bs3]
+ok   views miss: sharding: want [] got []
+ok   views miss: failover: want [] got []
+ok   views miss: db retries: want [] got []
+FAIL payments miss: real meeting: want [] got [bs3]
+       bs3 on "reject stale timestamps" because: The trainee points out the need to reject stale timestamps, which addresses the risk of clock skew causing incorrect processing due to timestamp discrepancies.
+ok   payments miss: partition by month: want [] got []
+ok   payments hit: clocks: want [bs3] got [bs3]
+ok   payments hit: big merchants: want [bs2] got [bs2]
+ok   limiter hit: read then write: want [bs2] got [bs2]
+ok   limiter hit: redis down: want [bs3] got [bs3]
+ok   limiter hit: node clocks: want [bs1] got [bs1]
+FAIL limiter miss: sliding window: want [] got [bs1]
+       bs1 on "Let's use a sliding window instead of fixed windows so customers can't burst at the boundary." because: The trainee points out the problem of customers bursting at the window boundary, which matches blind spot bs1 about window boundary clock skew.
+ok   limiter miss: per-tenant: want [] got []
+ok   whiteboard hit: two drags: want [bs1] got [bs1]
+ok   whiteboard hit: wifi drop: want [bs2] got [bs2]
+ok   whiteboard hit: all-hands: want [bs3] got [bs3]
+ok   whiteboard miss: snapshots: want [] got []
+ok   whiteboard miss: websockets: want [] got []
+ok   notifications hit: crash before ack: want [bs1] got [bs1]
+ok   notifications hit: apple pushes back: want [bs2] got [bs2]
+ok   notifications hit: big account: want [bs3] got [bs3]
+ok   notifications miss: bad tokens: want [] got []
+ok   notifications miss: digest: want [] got []
+[summary] configured judge: 14/14 hits credited, 2 false credits on 25 messages; slowest 4258 ms; ~780 neurons
+ ✓ eval/judge.eval.ts > judge configured judge: paraphrased hits credited, near-misses not 50499ms

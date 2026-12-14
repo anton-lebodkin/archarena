@@ -51,6 +51,17 @@ const MIGRATIONS: ReadonlyArray<readonly string[]> = [
     "ALTER TABLE messages ADD COLUMN reply_to TEXT",
     "ALTER TABLE messages ADD COLUMN data TEXT",
   ],
+  // 4: speaker drafts the guard rejected, so a moderator fallback can be traced.
+  [
+    `CREATE TABLE IF NOT EXISTS rejected_drafts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      speaker TEXT NOT NULL,
+      attempt INTEGER NOT NULL,
+      text TEXT NOT NULL,
+      verdict TEXT NOT NULL,
+      ts INTEGER NOT NULL
+    )`,
+  ],
 ];
 
 type MessageRow = {
@@ -188,6 +199,9 @@ export function createStore(storage: DurableObjectStorage) {
         attempts,
         guard,
       ),
+
+    addDraft: (speaker: SpeakerRole, attempt: number, text: string, verdict: string): void =>
+      void all("INSERT INTO rejected_drafts (speaker, attempt, text, verdict, ts) VALUES (?, ?, ?, ?, ?)", speaker, attempt, text, verdict, Date.now()),
 
     personaFlaws: () =>
       all<{ speaker: string; flaw: string | null }>("SELECT speaker, intentional_flaw AS flaw FROM turn_meta ORDER BY rowid"),

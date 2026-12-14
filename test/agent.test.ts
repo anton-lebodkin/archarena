@@ -93,10 +93,18 @@ describe("MeetingRoomAgent", () => {
 
   it("regenerates a turn that leaks, and never publishes the leaking draft", async () => {
     FAKE_CONFIG.leakingSpeakerCalls = 1;
-    const client = await openMeeting();
+    const meetingId = newMeetingId();
+    const client = await openMeeting(meetingId);
     expect(client.frames.join("\n").toLowerCase()).not.toContain("hot partition");
     // Two published turns took three speaker calls: the first draft was thrown away.
     expect(FAKE_CONFIG.calls.filter((c) => c.role === "speaker")).toHaveLength(3);
+    // ...and kept privately with the verdict that rejected it.
+    const drafts = await runInDurableObject(meetingStub(meetingId), (agent: MeetingRoomAgent) =>
+      agent.sql<{ text: string; verdict: string }>`SELECT text, verdict FROM rejected_drafts`,
+    );
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]!.text.toLowerCase()).toContain("hot partition");
+    expect(drafts[0]!.verdict).toBe("leak:terms:bs2");
     client.close();
   });
 

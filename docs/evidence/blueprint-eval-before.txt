@@ -1,0 +1,89 @@
+# npm run eval:blueprint, Dec 12, 2026: grader calibration, then blueprints from the old scenario prompt (eval/fixtures/blueprints-baseline.json)
+
+[scenario] VidVue
+  bs2 weak   View Count Overflow [s1 m2 c2 d2] (agrees)
+      The system may not be designed to handle extremely popular videos with view counts exceeding the maximum limit of the chosen data type, causing overflow errors. This problem occurs when the system's data type is not sufficiently large to store the view count of very popular videos.
+      grader: The description does not point to a particular component, key, or field that could overflow, only to a generic data‑type limit.
+[scenario] Distributed Rate Limiter
+  bs3 weak   False Positives Cascade [s0 m0 c1 d1] (agrees)
+      A single false positive rate limiting decision may cascade to multiple downstream systems, leading to a large number of incorrectly rate limited users. This can happen when the rate limiter's decisions are not properly isolated or retried.
+      grader: The description is generic and does not name a concrete component, key, or event in this system, nor does it spell out a specific failure mechanism.
+  bs4 STRONG Window boundary clock skew [s2 m2 c2 d2] (agrees)
+      Each gateway node decides which one-minute window a request falls in from its own clock. With one node two seconds ahead, a customer can spend a full allowance at the end of a window on one node and again at the start of the next on another, doubling their limit.
+      grader: It pinpoints gateway node clock skew as the trigger that lets a customer exceed their per‑minute allowance, a concrete failure that can cause revenue loss.
+[scenario] whiteboard-sync
+  bs2 weak   Connection State [s1 m1 c1 d2] (agrees)
+      If the system does not properly handle connection state transitions (e.g., users joining, leaving, or experiencing network partitions), it may lead to inconsistent or outdated whiteboard views for some users. This can happen when the system fails to correctly manage user connections and notify other users of changes in the collaboration group.
+      grader: The description mentions generic connection events but no concrete component, and the failure mode is vague, though a strong engineer would likely spot it.
+  bs1 weak   Operation Ordering [s1 m1 c2 d2] (DISAGREES: labelled strong)
+      Without a proper operation ordering mechanism, users' actions may be applied in an inconsistent order, leading to divergent whiteboard states. This can occur when multiple users are collaborating simultaneously and the system fails to resolve the order of operations correctly.
+      grader: The spot is generic about ordering without naming a specific service or algorithm, and the trigger is vague, but the impact (divergent state) is clearly critical and obvious to an experienced reviewer.
+[scenario] Fanout50M
+  bs3 weak   Eventual Consistency [s1 m1 c2 d2] (agrees)
+      The system may not ensure strong consistency across all nodes, leading to temporary inconsistencies and potential data loss during network partitions or concurrent updates. This can happen when the system prioritizes availability over consistency, causing issues when data is updated concurrently or during network failures.
+      grader: The description is generic about eventual consistency and does not name a concrete component, key, or event in this system, limiting the specificity and mechanism scores to 1.
+  bs4 STRONG Celebrity post fan-out [s2 m2 c2 d2] (agrees)
+      When an account with 20 million followers posts, fan-out creates 20 million jobs on that account's queue partition, so notifications from every other account on that partition wait behind it for many minutes.
+      grader: The spot clearly identifies the celebrity‑account queue partition as the trigger and explains the resulting backlog that can breach the 30‑second SLA, meeting all criteria for high scores.
+[scenario] Payment webhooks
+  bs1 STRONG Duplicate ledger entry on retry [s2 m2 c2 d2] (agrees)
+      When the database is slow and the handler answers after the gateway's 10-second timeout, the gateway sends the same webhook again and the handler inserts a second ledger row, so one payment is recorded twice.
+      grader: All criteria are met: the blind spot names the webhook handler, database latency, and gateway retry causing a concrete duplicate ledger entry, which is a critical data integrity and financial issue and would be obvious to a competent engineer.
+  bs2 weak   Webhook scalability [s1 m0 c0 d1] (agrees)
+      The system may not scale properly as webhook volume grows, causing issues when traffic increases.
+      grader: The description is generic about scalability without naming components or concrete failure triggers, making it low on specificity and mechanism, and it does not clearly affect the system at the stated load.
+[summary] calibration: grader agrees with 8/9 hand labels; ~383 neurons
+ ✓ eval/blueprint.eval.ts > calibration: grader agrees with hand labels 55263ms
+[scenario] VidVue
+  bs1 weak   Inconsistent Views [s1 m0 c0 d1]
+      The system may not account for users who watch the same video from multiple devices or browsers, leading to inaccurate view counts. This issue arises when the system fails to properly handle user identification across different platforms.
+      grader: The brief never requires deduplication of views per user, so the issue is a product‑definition question rather than a concrete system failure.
+  bs2 weak   View Count Overflow [s1 m2 c1 d2]
+      The system may not be designed to handle extremely popular videos with view counts exceeding the maximum limit of the chosen data type, causing overflow errors. This problem occurs when the system's data type is not sufficiently large to store the view count of very popular videos.
+      grader: Overflow is a concrete failure (counter exceeds its max value) but the brief does not specify the data type, making the risk generic and unlikely at the given scale.
+  bs3 weak   Stale View Counts [s1 m0 c1 d2]
+      The system may not have a mechanism to handle temporary network partitions or failures, leading to stale view counts that are not updated in real-time. This issue arises when the system does not properly handle network failures or partitions, causing view counts to become outdated.
+      grader: Staleness due to network partitions is a plausible SLA breach, yet the description lacks a concrete trigger and failure path.
+[scenario] Distributed Rate Limiter
+  bs1 STRONG Token Bucket Drift [s2 m2 c2 d2]
+      The distributed rate limiter's token bucket algorithm may drift out of sync across nodes, leading to inaccurate rate limiting. This can happen when nodes have different system clocks or experience network partitions.
+      grader: All criteria are met: token bucket component is named, concrete clock/partition trigger and drift failure, impact can block or allow abuse, and an experienced engineer would spot it.
+  bs2 weak   Hot Key Limiting [s1 m2 c2 d2]
+      A small set of highly popular keys may be rate limited too aggressively, leading to unfair restriction of legitimate users. This can happen when the rate limiter uses a simple key-based approach without considering key popularity or distribution.
+      grader: The spot mentions “keys” but does not identify which API or user key, so it is not fully specific to this system.
+  bs3 weak   False Positives Cascade [s1 m2 c2 d1]
+      A single false positive rate limiting decision may cascade to multiple downstream systems, leading to a large number of incorrectly rate limited users. This can happen when the rate limiter's decisions are not properly isolated or retried.
+      grader: The description is generic about “false positives” without tying them to a concrete component or event, and the cascade effect is not obvious from the brief alone.
+[scenario] whiteboard-sync
+  bs1 weak   Operation Ordering [s1 m2 c2 d2]
+      Without a proper operation ordering mechanism, users' actions may be applied in an inconsistent order, leading to divergent whiteboard states. This can occur when multiple users are collaborating simultaneously and the system fails to resolve the order of operations correctly.
+      grader: The description is generic about ordering without naming a concrete component (e.g., OT/CRDT engine), limiting specificity to 1.
+  bs2 weak   Connection State [s1 m2 c1 d2]
+      If the system does not properly handle connection state transitions (e.g., users joining, leaving, or experiencing network partitions), it may lead to inconsistent or outdated whiteboard views for some users. This can happen when the system fails to correctly manage user connections and notify other users of changes in the collaboration group.
+      grader: It mentions connection‑state handling in abstract terms without identifying a specific service or event, so specificity is 1.
+  bs3 weak   Data Reconciliation [s1 m2 c2 d2]
+      When users collaborate on a whiteboard, changes can be made concurrently, and without a robust data reconciliation strategy, these changes might not be accurately merged, resulting in data loss or inconsistencies. This issue arises when the system lacks a mechanism to effectively reconcile and integrate the concurrent modifications made by different users.
+      grader: The spot talks about a generic “data reconciliation strategy” without pinpointing a concrete component, giving a specificity score of 1.
+[scenario] PaymentWebhookProcessor
+  bs1 STRONG Idempotent Retry [s2 m2 c2 d2]
+      The system may process duplicate webhooks, resulting in incorrect payment records, when retries are not properly handled. This can occur when the payment gateway resends a webhook due to a timeout or failure.
+      grader: All criteria are fully satisfied, giving maximum scores.
+  bs2 weak   Partition Skew [s1 m1 c1 d1]
+      The system's database partitions may become unevenly distributed, leading to hotspots and increased latency, as the number of merchants and transactions grows. This can happen when the partitioning strategy is not designed to handle the expected data volume and distribution.
+      grader: Description is generic and lacks concrete component details, limiting specificity and impact scores.
+  bs3 weak   Clock Skew Drift [s1 m2 c1 d1]
+      The system's clocks may drift apart over time, causing inconsistencies in timestamped payment records, when not properly synchronized. This can occur when the system relies on local clocks without a centralized timekeeping mechanism.
+      grader: While the failure mode is clear, the brief does not highlight time‑synchronization concerns, reducing specificity and criticality.
+[scenario] Fanout50M
+  bs1 weak   Partition Skew [s1 m0 c1 d2]
+      The system may experience uneven partitioning, leading to hot partitions that cause bottlenecks and increased latency during peak usage periods. This can happen when the partitioning strategy is not well-designed, causing some partitions to receive disproportionately more traffic than others.
+      grader: The description is generic about partitioning without naming a concrete key or component, and it lacks a specific trigger‑failure chain.
+  bs2 weak   Idempotency Failure [s1 m0 c1 d2]
+      The system may not handle duplicate or retried requests correctly, leading to unexpected behavior, such as sending duplicate notifications or overwriting previous updates. This can occur when the system does not implement idempotent operations, causing issues when requests are retried or duplicated.
+      grader: It mentions idempotency in abstract terms, not a particular request type or service that would cause duplicate sends.
+  bs3 weak   Eventual Consistency [s1 m0 c1 d2]
+      The system may not ensure strong consistency across all nodes, leading to temporary inconsistencies and potential data loss during network partitions or concurrent updates. This can happen when the system prioritizes availability over consistency, causing issues when data is updated concurrently or during network failures.
+      grader: The eventual‑consistency risk is described generically without a concrete event (e.g., a write to the notification store) that would lead to inconsistency.
+[summary] baseline: 2/15 blind spots strong; ~476 neurons
+ ✓ eval/blueprint.eval.ts > baseline: blueprints from the old prompt 75339ms
+ ↓ eval/blueprint.eval.ts > current: blueprints from the current prompt

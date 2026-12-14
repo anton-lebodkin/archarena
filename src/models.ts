@@ -32,6 +32,7 @@ export interface ModelChoice {
 const LLAMA_33 = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const GLM_47_FLASH = "@cf/zai-org/glm-4.7-flash";
 const GPT_OSS_120B = "@cf/openai/gpt-oss-120b";
+const GPT_OSS_20B = "@cf/openai/gpt-oss-20b";
 
 const LOW_REASONING: Pick<ModelChoice, "options"> = { options: { reasoningEffort: "low" } };
 
@@ -51,7 +52,10 @@ export const MODELS: Record<Role, ModelChoice> = {
   scenario: { id: LLAMA_33, mode: "json", maxOutputTokens: 2000, temperature: 0.8, timeoutMs: 60_000, maxRetries: 1 },
   // Speakers regenerate on their own (see produceTurn), so the SDK doesn't retry them too.
   speaker: { id: LLAMA_33, mode: "json", maxOutputTokens: 400, temperature: 0.9, timeoutMs: 30_000, maxRetries: 0 },
-  guard: { id: GLM_47_FLASH, mode: "text", maxOutputTokens: 24, temperature: 0, timeoutMs: 15_000, maxRetries: 0, options: { reasoningEffort: null } },
+  // gpt-oss-20b guards: on eval/guard.eval.ts it passed 6 of 6 real answers to the trainee and caught
+  // 4 of 4 paraphrased leaks; GLM-4.7-Flash flagged all 6 answers whatever the prompt said.
+  // maxOutputTokens covers its reasoning as well as the one-line verdict.
+  guard: { id: GPT_OSS_20B, mode: "text", maxOutputTokens: 600, temperature: 0, timeoutMs: 15_000, maxRetries: 0, ...LOW_REASONING },
   // The judge and debrief return lists, which JSON mode leaves empty (see CallMode).
   // gpt-oss-120b judges: on eval/judge.eval.ts it made 1 false credit on 10
   // near-miss messages where Llama 3.3 made 3-4, at the same cost per call.
@@ -71,6 +75,7 @@ const NEURONS_PER_MILLION: Record<string, [number, number]> = {
   [GLM_47_FLASH]: [5_500, 36_364],
   "@cf/google/gemma-4-26b-a4b-it": [9_091, 27_273],
   [GPT_OSS_120B]: [31_818, 68_182],
+  [GPT_OSS_20B]: [18_182, 27_273],
 };
 
 export function estimateNeurons(model: string, inputTokens: number, outputTokens: number): number {
@@ -144,6 +149,12 @@ const addUsage = (a: Usage, b: Usage): Usage => ({ inputTokens: a.inputTokens + 
 
 const NO_USAGE: Usage = { inputTokens: 0, outputTokens: 0 };
 
+/** The most an abandoned request could cost: about 3 characters a token, and every output token allowed. */
+export const abandonedUsage = (choice: ModelChoice, system: string, prompt: string): Usage => ({
+  inputTokens: Math.ceil((system.length + prompt.length) / 3),
+  outputTokens: choice.maxOutputTokens,
+});
+
 /** The model answered, but not with output that passes the schema. Carries what the attempts used. */
 export class ModelOutputError extends Error {
   override name = "ModelOutputError";
@@ -182,6 +193,23 @@ function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>,
   const report = async (role: Role, choice: ModelChoice, usage: Usage) =>
     opts.onUsage?.({ role, model: choice.id, ...usage, neurons: estimateNeurons(choice.id, usage.inputTokens, usage.outputTokens) });
 
+  /**
+   * Runs one request. A request the app abandons (an interrupt or its timeout) is still
+   * billed in full: Workers AI finishes the generation anyway, as the AI Gateway logs
+   * of a real meeting show. Its usage never arrives, so it is charged the most it could
+   * cost, and the budgets stay on the safe side.
+   */
+  async function run<R>(role: Role, choice: ModelChoice, req: ModelRequest, system: string, prompt: string, call: (s: ReturnType<typeof settings>) => Promise<R>) {
+    const s = settings(choice, req);
+    try {
+      return await call(s);
+    } catch (err) {
+      // A failing usage hook must not hide why the request failed.
+      if (s.abortSignal.aborted) await report(role, choice, abandonedUsage(choice, system, prompt)).catch(() => undefined);
+      throw err;
+    }
+  }
+
   const result = <T>(choice: ModelChoice, value: T, usage: Usage): CallResult<T> => ({
     value,
     model: choice.id,
@@ -190,7 +218,7 @@ function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>,
   });
 
   async function plain(role: Role, choice: ModelChoice, req: ModelRequest, system: string, prompt: string) {
-    const r = await generateText({ ...settings(choice, req), system, prompt });
+    const r = await run(role, choice, req, system, prompt, (s) => generateText({ ...s, system, prompt }));
     const usage = toUsage(r.totalUsage);
     await report(role, choice, usage);
     return { text: r.text, usage };
@@ -202,7 +230,9 @@ function createWorkersAIClient(env: ModelEnv, models: Record<Role, ModelChoice>,
    */
   async function jsonMode<T>(role: Role, choice: ModelChoice, schema: z.ZodType<T>, req: ModelRequest): Promise<CallResult<T> | { spent: Usage }> {
     try {
-      const r = await generateText({ ...settings(choice, req), system: req.system, prompt: req.prompt, output: Output.object({ schema }) });
+      const r = await run(role, choice, req, req.system, req.prompt, (s) =>
+        generateText({ ...s, system: req.system, prompt: req.prompt, output: Output.object({ schema }) }),
+      );
       const usage = toUsage(r.totalUsage);
       await report(role, choice, usage);
       const parsed = schema.safeParse(r.output);

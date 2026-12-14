@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { MeetingRoomAgent } from "../src/agent";
 import { FAKE_BLUEPRINT, FAKE_CONFIG, resetFakes } from "../src/fakes";
 import { limitsFrom } from "../src/limits";
+import { abandonedUsage, createModelClient, estimateNeurons, MODELS, type UsageReport } from "../src/models";
 import type { PublicMessage } from "../src/schemas";
 import { TestClient } from "./client";
 import { getQuota, meetingStub, newMeetingId, openMeeting, resetBudget, sleep, TOPIC } from "./helpers";
@@ -86,6 +87,33 @@ describe("model failures", () => {
     expect(debrief.blindSpots.map((b) => b.concept)).toEqual([bs1.concept, bs2.concept, bs3.concept]);
     expect(client.state!.error).toMatch(/written feedback failed/);
     client.close();
+  });
+});
+
+describe("budget", () => {
+  it("charges a model call the app abandons, which Workers AI still bills", async () => {
+    // Stands in for the AI binding: it never answers, and fails once the request is aborted.
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => (started = resolve));
+    const AI = {
+      run: (_model: string, _input: unknown, options?: { signal?: AbortSignal }) =>
+        new Promise((_, reject) => {
+          started();
+          options?.signal?.addEventListener("abort", () => reject(options.signal!.reason));
+        }),
+    } as unknown as Ai;
+    const reports: UsageReport[] = [];
+    const client = createModelClient({ AI, AI_GATEWAY_ID: "default", USE_FAKE_MODELS: "false" }, { onUsage: (u) => void reports.push(u) });
+
+    const interrupt = new AbortController();
+    const call = client.text("speaker", { system: "You are the SRE.", prompt: "Answer the trainee.", abortSignal: interrupt.signal });
+    await running;
+    interrupt.abort();
+    await expect(call).rejects.toThrow();
+
+    const most = abandonedUsage(MODELS.speaker, "You are the SRE.", "Answer the trainee.");
+    expect(most.outputTokens).toBe(MODELS.speaker.maxOutputTokens);
+    expect(reports).toEqual([{ role: "speaker", model: MODELS.speaker.id, ...most, neurons: estimateNeurons(MODELS.speaker.id, most.inputTokens, most.outputTokens) }]);
   });
 });
 
@@ -186,6 +214,7 @@ describe("restarts and storage", () => {
       agent.sql`ALTER TABLE messages DROP COLUMN reply_to`;
       agent.sql`ALTER TABLE messages DROP COLUMN data`;
       agent.sql`ALTER TABLE messages ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`;
+      agent.sql`DROP TABLE rejected_drafts`;
       agent.sql`UPDATE meta SET value = '1' WHERE key = 'schema_version'`;
     });
     await evictDurableObject(stub);
@@ -195,13 +224,15 @@ describe("restarts and storage", () => {
     expect(history).toHaveLength(turns);
     // Old lines read as ordinary debate lines.
     expect(history.every((m) => m.kind === "say" && m.note === null)).toBe(true);
-    const { columns, version } = await runInDurableObject(stub, (agent: MeetingRoomAgent) => ({
+    const { columns, drafts, version } = await runInDurableObject(stub, (agent: MeetingRoomAgent) => ({
       columns: agent.sql<{ name: string }>`SELECT name FROM pragma_table_info('messages')`.map((r) => r.name),
+      drafts: agent.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'rejected_drafts'`[0]!.n,
       version: agent.sql<{ value: string }>`SELECT value FROM meta WHERE key = 'schema_version'`[0]!.value,
     }));
     expect(columns).not.toContain("epoch");
     expect(columns).toEqual(expect.arrayContaining(["kind", "reply_to", "data"]));
-    expect(version).toBe("3");
+    expect(drafts).toBe(1);
+    expect(version).toBe("4");
     again.close();
   });
 

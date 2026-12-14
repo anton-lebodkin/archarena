@@ -1,0 +1,115 @@
+{
+  "note": "Blueprints written by the scenario prompt before Dec 12, 2026, one per preset topic (npm run eval:blueprint output). Kept so a changed prompt can be compared with the same grader.",
+  "blueprints": [
+    {
+      "topic": "Real-time video view counter",
+      "title": "VidVue",
+      "publicBrief": "Build a real-time video view counter for 10 million daily active users, handling 500 requests per second, with a data volume of 100 GB per day. The system should update view counts with a latency of less than 1 second and a freshness guarantee of 1 minute. The development team consists of 5 engineers with a monthly budget of $50,000.",
+      "targetBlindSpots": [
+        {
+          "id": "bs1",
+          "concept": "Inconsistent Views",
+          "description": "The system may not account for users who watch the same video from multiple devices or browsers, leading to inaccurate view counts. This issue arises when the system fails to properly handle user identification across different platforms."
+        },
+        {
+          "id": "bs2",
+          "concept": "View Count Overflow",
+          "description": "The system may not be designed to handle extremely popular videos with view counts exceeding the maximum limit of the chosen data type, causing overflow errors. This problem occurs when the system's data type is not sufficiently large to store the view count of very popular videos."
+        },
+        {
+          "id": "bs3",
+          "concept": "Stale View Counts",
+          "description": "The system may not have a mechanism to handle temporary network partitions or failures, leading to stale view counts that are not updated in real-time. This issue arises when the system does not properly handle network failures or partitions, causing view counts to become outdated."
+        }
+      ]
+    },
+    {
+      "topic": "Distributed rate limiter",
+      "title": "Distributed Rate Limiter",
+      "publicBrief": "Design a distributed rate limiter to handle 10,000 requests per second from 1 million users, with a latency target of 10ms and a data volume of 100GB. The system should be built by a team of 5 engineers with a monthly budget of $50,000. The rate limiter will be used to protect a set of APIs from abuse and ensure fair usage.",
+      "targetBlindSpots": [
+        {
+          "id": "bs1",
+          "concept": "Token Bucket Drift",
+          "description": "The distributed rate limiter's token bucket algorithm may drift out of sync across nodes, leading to inaccurate rate limiting. This can happen when nodes have different system clocks or experience network partitions."
+        },
+        {
+          "id": "bs2",
+          "concept": "Hot Key Limiting",
+          "description": "A small set of highly popular keys may be rate limited too aggressively, leading to unfair restriction of legitimate users. This can happen when the rate limiter uses a simple key-based approach without considering key popularity or distribution."
+        },
+        {
+          "id": "bs3",
+          "concept": "False Positives Cascade",
+          "description": "A single false positive rate limiting decision may cascade to multiple downstream systems, leading to a large number of incorrectly rate limited users. This can happen when the rate limiter's decisions are not properly isolated or retried."
+        }
+      ]
+    },
+    {
+      "topic": "Collaborative whiteboard sync",
+      "title": "whiteboard-sync",
+      "publicBrief": "Build a real-time collaborative whiteboard system for 100,000 concurrent users, handling 50 requests per second, with an average data volume of 1 GB per minute. The system should ensure a latency of under 200 ms and a data freshness guarantee of 1 second. The development team consists of 8 engineers with a monthly budget of $150,000.",
+      "targetBlindSpots": [
+        {
+          "id": "bs1",
+          "concept": "Operation Ordering",
+          "description": "Without a proper operation ordering mechanism, users' actions may be applied in an inconsistent order, leading to divergent whiteboard states. This can occur when multiple users are collaborating simultaneously and the system fails to resolve the order of operations correctly."
+        },
+        {
+          "id": "bs2",
+          "concept": "Connection State",
+          "description": "If the system does not properly handle connection state transitions (e.g., users joining, leaving, or experiencing network partitions), it may lead to inconsistent or outdated whiteboard views for some users. This can happen when the system fails to correctly manage user connections and notify other users of changes in the collaboration group."
+        },
+        {
+          "id": "bs3",
+          "concept": "Data Reconciliation",
+          "description": "When users collaborate on a whiteboard, changes can be made concurrently, and without a robust data reconciliation strategy, these changes might not be accurately merged, resulting in data loss or inconsistencies. This issue arises when the system lacks a mechanism to effectively reconcile and integrate the concurrent modifications made by different users."
+        }
+      ]
+    },
+    {
+      "topic": "Payment webhook processor",
+      "title": "PaymentWebhookProcessor",
+      "publicBrief": "Design a payment webhook processor to handle 500 requests per second from various payment gateways, processing $10 million in transactions daily. The system must provide a latency of under 100ms and support 100,000 merchants. The development team consists of 8 engineers with a monthly budget of $150,000.",
+      "targetBlindSpots": [
+        {
+          "id": "bs1",
+          "concept": "Idempotent Retry",
+          "description": "The system may process duplicate webhooks, resulting in incorrect payment records, when retries are not properly handled. This can occur when the payment gateway resends a webhook due to a timeout or failure."
+        },
+        {
+          "id": "bs2",
+          "concept": "Partition Skew",
+          "description": "The system's database partitions may become unevenly distributed, leading to hotspots and increased latency, as the number of merchants and transactions grows. This can happen when the partitioning strategy is not designed to handle the expected data volume and distribution."
+        },
+        {
+          "id": "bs3",
+          "concept": "Clock Skew Drift",
+          "description": "The system's clocks may drift apart over time, causing inconsistencies in timestamped payment records, when not properly synchronized. This can occur when the system relies on local clocks without a centralized timekeeping mechanism."
+        }
+      ]
+    },
+    {
+      "topic": "Notification fan-out for 50M users",
+      "title": "Fanout50M",
+      "publicBrief": "Design a notification fan-out system for 50 million users, handling 10,000 requests per second, with a latency target of under 100ms and data volume of 1TB. The team consists of 8 engineers with a monthly budget of $200,000. The system should integrate with existing user profiles and notification content stores.",
+      "targetBlindSpots": [
+        {
+          "id": "bs1",
+          "concept": "Partition Skew",
+          "description": "The system may experience uneven partitioning, leading to hot partitions that cause bottlenecks and increased latency during peak usage periods. This can happen when the partitioning strategy is not well-designed, causing some partitions to receive disproportionately more traffic than others."
+        },
+        {
+          "id": "bs2",
+          "concept": "Idempotency Failure",
+          "description": "The system may not handle duplicate or retried requests correctly, leading to unexpected behavior, such as sending duplicate notifications or overwriting previous updates. This can occur when the system does not implement idempotent operations, causing issues when requests are retried or duplicated."
+        },
+        {
+          "id": "bs3",
+          "concept": "Eventual Consistency",
+          "description": "The system may not ensure strong consistency across all nodes, leading to temporary inconsistencies and potential data loss during network partitions or concurrent updates. This can happen when the system prioritizes availability over consistency, causing issues when data is updated concurrently or during network failures."
+        }
+      ]
+    }
+  ]
+}

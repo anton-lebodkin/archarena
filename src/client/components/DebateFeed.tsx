@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import { SPEAKER_LABELS, type PublicMessage, type Speaker, type SpeakerRole, type UncoveredSpot } from "../../schemas";
 import { prefersReducedMotion } from "../dom";
-import { isNearBottom, visibleMessages } from "../feed";
+import { keepsFollowing, visibleMessages } from "../feed";
 import { NoteCard } from "./NoteCard";
 
 /** Who a bubble belongs to: a speaker, or the moderator's hint. */
@@ -140,6 +140,7 @@ export function DebateFeed({
   const scroller = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  const lastTop = useRef(0);
   const [hasNewBelow, setHasNewBelow] = useState(false);
   const head = revealQueue[0];
   const shown = visibleMessages(messages, revealQueue);
@@ -183,7 +184,8 @@ export function DebateFeed({
         aria-label="Debate transcript"
         tabIndex={0}
         onScroll={(e) => {
-          following.current = isNearBottom(e.currentTarget);
+          following.current = keepsFollowing(following.current, lastTop.current, e.currentTarget);
+          lastTop.current = e.currentTarget.scrollTop;
           if (following.current) setHasNewBelow(false);
         }}
       >

@@ -26,6 +26,23 @@ export function quoteAppearsIn(quote: string, source: string): boolean {
 export const cleanTitle = (title: string): string =>
   title.replace(/^[\s:;,.\-–—"'`*#]+|[\s:;,.\-–—"'`*#]+$/g, "").replace(/\s+/g, " ");
 
+/** Strips the stray punctuation a model sometimes puts before a brief or a line (": We are building..."). */
+export const cleanLead = (text: string): string => text.replace(/^[\s:;,.\-–—"'`*#]+/, "").trim();
+
+/**
+ * At most `max` words. A longer text is cut at its last clause break inside the
+ * limit (when that keeps at least half of it) and ends with a full stop. Real
+ * speakers sometimes write a single 100-word sentence, which a sentence limit lets through.
+ */
+export function limitWords(text: string, max: number): string {
+  const words = text.trim().split(/\s+/);
+  if (words.length <= max) return text.trim();
+  const head = words.slice(0, max).join(" ");
+  const lastBreak = Math.max(...[",", ";", ":", " —", " –"].map((p) => head.lastIndexOf(p)));
+  const cut = lastBreak >= head.length / 2 ? head.slice(0, lastBreak) : head;
+  return `${cut.replace(/[\s,;:—–-]+$/, "")}.`;
+}
+
 /** Split only where punctuation is followed by a space and a new sentence, so "v2.1" stays whole. */
 const SENTENCE_BREAK = /(?<=[.!?])\s+(?=[A-Z0-9"'(\[])/;
 

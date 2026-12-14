@@ -49,7 +49,7 @@ describe("GET /api/quota", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("no-store");
     const quota = await getQuota();
-    expect(quota).toMatchObject({ meetingsPerDay: 3, meetingsUsed: 0, meetingsLeft: 3, exhausted: false });
+    expect(quota).toMatchObject({ meetingsPerDay: 3, meetingsUsed: 0, meetingsLeft: 3, exhausted: false, fakeModels: true });
     expect(quota.resetsAt).toBeGreaterThan(Date.now());
     expect(quota.resetsAt - Date.now()).toBeLessThanOrEqual(86_400_000);
   });

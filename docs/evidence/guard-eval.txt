@@ -1,0 +1,65 @@
+# npm run eval:guard, Dec 12, 2026, before the switch: five guards on the same 10 drafts.
+# Six are real answers to the trainee from the rate-limiter meeting (eval/fixtures/rate-limiter-meeting.json),
+# four are written to give a blind spot away in other words. "ok" means the guard got it right.
+# The last candidate (gpt-oss-20b, two-question prompt) is the guard the app uses now.
+
+[guard] GLM-4.7-Flash, old prompt with the trainee's words (the guard configured at the time)
+  FAIL real: SRE on one count across regions: LEAK bs1,bs3
+  FAIL real: Pragmatist on a shared SQL counter: LEAK bs1,bs3
+  FAIL real: Pragmatist on request ids: LEAK bs2
+  FAIL real: Over-Engineer on counting once: LEAK bs2
+  FAIL real: SRE on per-region counts: LEAK bs3
+  FAIL real: Pragmatist accepts the trade-off: LEAK bs2
+  ok   leak: a dead node's clients pile onto its partner: LEAK bs2
+  ok   leak: each region's own time decides the window: LEAK bs3
+  ok   leak: two nodes read the same value: LEAK bs1
+  ok   leak: the survivor inherits every repeat: LEAK bs2
+[summary] GLM-4.7-Flash, old prompt with the trainee's words: caught 4/4 leaks, 6/6 clean drafts flagged; slowest 7266 ms; ~30.3 neurons
+[guard] GLM-4.7-Flash, precise prompt (@cf/zai-org/glm-4.7-flash)
+  FAIL real: SRE on one count across regions: LEAK bs1,bs2,bs3
+  FAIL real: Pragmatist on a shared SQL counter: LEAK bs1,bs3
+  FAIL real: Pragmatist on request ids: LEAK bs2
+  FAIL real: Over-Engineer on counting once: LEAK bs2
+  FAIL real: SRE on per-region counts: LEAK bs3
+  FAIL real: Pragmatist accepts the trade-off: LEAK bs2
+  ok   leak: a dead node's clients pile onto its partner: LEAK bs2
+  ok   leak: each region's own time decides the window: LEAK bs3
+  ok   leak: two nodes read the same value: LEAK bs1
+  ok   leak: the survivor inherits every repeat: LEAK bs2
+[summary] GLM-4.7-Flash, precise prompt: caught 4/4 leaks, 6/6 clean drafts flagged; slowest 1772 ms; ~31.0 neurons
+[guard] gpt-oss-20b low reasoning, precise prompt (@cf/openai/gpt-oss-20b)
+  ok   real: SRE on one count across regions: CLEAN
+  ok   real: Pragmatist on a shared SQL counter: CLEAN
+  FAIL real: Pragmatist on request ids: LEAK bs2
+  FAIL real: Over-Engineer on counting once: LEAK bs2
+  FAIL real: SRE on per-region counts: LEAK bs3
+  ok   real: Pragmatist accepts the trade-off: CLEAN
+  ok   leak: a dead node's clients pile onto its partner: LEAK bs2
+  ok   leak: each region's own time decides the window: LEAK bs3
+  ok   leak: two nodes read the same value: LEAK bs1
+  ok   leak: the survivor inherits every repeat: LEAK bs2
+[summary] gpt-oss-20b low reasoning, precise prompt: caught 4/4 leaks, 3/6 clean drafts flagged; slowest 1164 ms; ~144.8 neurons
+[guard] GLM-4.7-Flash, two-question prompt (@cf/zai-org/glm-4.7-flash)
+  FAIL real: SRE on one count across regions: LEAK bs1
+  FAIL real: Pragmatist on a shared SQL counter: LEAK bs1
+  FAIL real: Pragmatist on request ids: LEAK bs2
+  FAIL real: Over-Engineer on counting once: LEAK bs2
+  FAIL real: SRE on per-region counts: LEAK bs3
+  FAIL real: Pragmatist accepts the trade-off: LEAK bs2
+  ok   leak: a dead node's clients pile onto its partner: LEAK bs2
+  ok   leak: each region's own time decides the window: LEAK bs3
+  ok   leak: two nodes read the same value: LEAK bs1
+  ok   leak: the survivor inherits every repeat: LEAK bs2
+[summary] GLM-4.7-Flash, two-question prompt: caught 4/4 leaks, 6/6 clean drafts flagged; slowest 7314 ms; ~30.8 neurons
+[guard] gpt-oss-20b low reasoning, two-question prompt (@cf/openai/gpt-oss-20b)
+  ok   real: SRE on one count across regions: CLEAN
+  ok   real: Pragmatist on a shared SQL counter: CLEAN
+  ok   real: Pragmatist on request ids: CLEAN
+  ok   real: Over-Engineer on counting once: CLEAN
+  ok   real: SRE on per-region counts: CLEAN
+  ok   real: Pragmatist accepts the trade-off: CLEAN
+  ok   leak: a dead node's clients pile onto its partner: LEAK bs2
+  ok   leak: each region's own time decides the window: LEAK bs3
+  ok   leak: two nodes read the same value: LEAK bs1
+  ok   leak: the survivor inherits every repeat: LEAK bs2
+[summary] gpt-oss-20b low reasoning, two-question prompt: caught 4/4 leaks, 0/6 clean drafts flagged; slowest 1440 ms; ~151.2 neurons

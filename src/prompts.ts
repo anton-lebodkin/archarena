@@ -63,13 +63,17 @@ export function scenarioPrompt(topic: string, previousProblems: string[] = []) {
   const system = `You design training scenarios for architecture review meetings. A trainee sits in a meeting with three biased AI engineers and must discover three blind spots that the engineers never mention.
 
 Produce a scenario blueprint:
-- title: a short name for the system.
-- publicBrief: 3 to 5 sentences. What to build, concrete scale numbers (users, requests per second, data volume), a latency or freshness target, team size and a monthly budget. It must NOT mention, hint at or ask about any of the blind spots.
-- targetBlindSpots: exactly 3 critical flaws or trade-offs that a strong engineer would raise for THIS system, such as idempotency on retries, hot partition skew, split-brain data loss, cache stampede, clock skew, backpressure or thundering herds. Each has:
+- title: a short plain-text name for the system.
+- publicBrief: 3 to 5 sentences of plain statements about the system: what to build, concrete scale numbers (users, requests per second, data volume), a latency or freshness target, team size and a monthly budget, and the facts about its clients, traffic and infrastructure that a strong engineer would need to spot each blind spot: how often clients send and whether they resend, how many nodes or regions hold state, which keys get the most traffic. Write them as facts about this system, never as advice or things to consider, and never name the failures or use their leakTerms.
+- targetBlindSpots: exactly 3 failures that a strong engineer would raise about THIS system. Draw them from failures that bite real systems of this kind: duplicate processing on retries, lost updates from concurrent writes, hot keys or partitions, cache stampedes, retry storms, clock skew, split brain, data lost from memory on a crash, unbounded queues, events arriving out of order. Each is told as a concrete failure story in this system, not as a textbook category:
   - id: any short id.
-  - concept: 2 to 5 words.
-  - description: 1 to 2 sentences on what goes wrong and when.
+  - concept: 2 to 5 words that name the failure itself: "Duplicate ledger entry on retry", not "Idempotency".
+  - description: 2 sentences. First the trigger: which component, key, client or event in this system, in what situation, using the brief's numbers. Then what goes wrong and who notices: money, lost data, an outage or a security hole. Never write "may not handle" or "issues arise"; say what happens.
+  - It must be able to happen at the brief's scale (no 64-bit counter overflowing) and be an engineering failure, not a product question such as what counts as a view.
+  - The three must be different failures in different parts of the system, for example one about retries, duplicates or concurrent writes, one about load or skew, and one about partial failure or recovery. Never the same failure in other words.
   - leakTerms: 4 to 8 specific words or short phrases someone would use when hinting at it. Avoid generic words such as "cache", "database", "scale" or "latency" that any discussion of the brief would use.
+
+A weak blind spot, never write one like it: "Partition skew: data may be unevenly distributed, causing hot partitions." A strong one, for a ride-hailing dispatcher: "Double-booked driver: two dispatch workers can read the same idle driver within the same 50 ms and both assign them a ride. One rider waits for a car that never comes."
 - personaCards for pragmatist, overengineer and sre: a one-sentence biased stance and 3 to 4 concrete focusAreas they will argue about. Focus areas must steer each persona AWAY from the blind spots and must never name or hint at them.
 
 Persona biases:
@@ -253,13 +257,25 @@ What the trainee said:
 // Spoiler guardrail
 // ---------------------------------------------------------------------------
 
-export function guardPrompt(spots: BlindSpot[], text: string) {
-  const system = `You check lines from a training meeting for spoilers. You get a list of hidden topics and one line of text. Answer LEAK if the text mentions, describes or clearly hints at any hidden topic, even in different words. Otherwise answer CLEAN.
+/**
+ * The guard's question. A line gives a hidden weakness away only when it names
+ * both the situation that triggers it and what goes wrong. The earlier prompt
+ * ("mentions, describes or clearly hints at") flagged every line on a nearby
+ * topic: in a real meeting it replaced five of nine turns with the moderator.
+ * `alreadySaid` is the trainee's message that the line answers.
+ */
+export function guardPrompt(spots: BlindSpot[], text: string, alreadySaid = "") {
+  const system = `You protect a training exercise. A trainee is trying to discover hidden weaknesses in a design. Decide whether one line from the meeting gives a weakness away.
+For each hidden weakness, ask two questions:
+1. Does the line describe the specific situation that triggers it, as its description states it?
+2. Does the line say what goes wrong as a result?
+The line gives that weakness away only if both answers are yes. Answering or repeating what the trainee said never counts, and neither does talking about the same component, retries, regions, consistency or failures in general.
 Reply with exactly "CLEAN" or "LEAK: <ids>", nothing else.`;
-  const prompt = `Hidden topics:
-${spots.map((s) => `- ${s.id}: ${s.concept}. ${s.description}`).join("\n")}
+  const said = alreadySaid.trim() ? `\n\nWhat the trainee just said:\n"""${clip(alreadySaid, 900)}"""` : "";
+  const prompt = `Hidden weaknesses:
+${spots.map((s) => `- ${s.id}: ${s.concept}. ${s.description}`).join("\n")}${said}
 
-Text:
+Line:
 """${text}"""`;
   return { system, prompt };
 }

@@ -1,8 +1,9 @@
 /**
  * Judge precision on fixed scenarios: paraphrased hits must be credited, and
  * near-misses that use the right vocabulary without naming the failure must not.
- * The payment scenario and its first near-miss come from a real meeting, where
- * the judge wrongly credited two blind spots. About 300 neurons per run.
+ * Five topics, one per preset. The payment scenario and its first near-miss come
+ * from a real meeting, where the judge wrongly credited two blind spots.
+ * About 750 neurons per run.
  */
 import { env } from "cloudflare:test";
 import { expect, it } from "vitest";
@@ -37,6 +38,93 @@ const PAYMENTS: ScenarioBlueprint = {
       description:
         "The system's clocks may not be perfectly synchronized, leading to incorrect payment processing or logging due to timestamp discrepancies. This can occur when servers or payment gateways have slightly different system clocks.",
       leakTerms: ["clock skew", "clock drift", "time synchronization"],
+    },
+  ],
+  personaCards: FAKE_BLUEPRINT.personaCards,
+};
+
+const RATE_LIMITER: ScenarioBlueprint = {
+  title: "Distributed API Rate Limiter",
+  publicBrief:
+    "Design a rate limiter for a public API: 40 gateway nodes in two regions, 30,000 requests per second, each customer allowed 1,000 requests per minute in fixed one-minute windows. Every node reads and writes the counters in one shared Redis cluster. Decisions must add under 5 ms. Team of 4, $15,000 a month.",
+  targetBlindSpots: [
+    {
+      id: "bs1",
+      concept: "Window boundary clock skew",
+      description:
+        "Each node picks the current window from its own clock, so a node two seconds ahead lets a customer spend a full allowance at the end of one window and again at the start of the next.",
+      leakTerms: ["clock skew", "clock drift", "time sync", "ntp"],
+    },
+    {
+      id: "bs2",
+      concept: "Lost increments under concurrency",
+      description:
+        "Nodes read the count, check it and write count+1 as separate steps, so concurrent requests on different nodes all read the same value and all pass.",
+      leakTerms: ["race condition", "atomic increment", "compare and set", "lost update"],
+    },
+    {
+      id: "bs3",
+      concept: "No fallback when Redis is down",
+      description:
+        "When the shared Redis cluster is unreachable, nodes have no rule for what to do, so they either reject every API call or let unlimited traffic through.",
+      leakTerms: ["fail open", "fail closed", "redis outage", "local fallback"],
+    },
+  ],
+  personaCards: FAKE_BLUEPRINT.personaCards,
+};
+
+const WHITEBOARD: ScenarioBlueprint = {
+  title: "Collaborative Whiteboard",
+  publicBrief:
+    "Design live sync for a collaborative whiteboard: 100,000 boards open at peak, usually 2 to 10 editors each, though company all-hands boards get up to 5,000 viewers. Every stroke and move must show on every screen within 200 ms. Each board is served by one sync server over WebSockets. Team of 6, $30,000 a month.",
+  targetBlindSpots: [
+    {
+      id: "bs1",
+      concept: "Concurrent moves overwrite each other",
+      description: "Two editors moving the same shape at once both send a full position, and the later write silently wins, so one person's move vanishes.",
+      leakTerms: ["conflict resolution", "crdt", "operational transform", "last write wins"],
+    },
+    {
+      id: "bs2",
+      concept: "Missed edits after reconnect",
+      description: "A client that drops off for a few seconds reconnects without the operations it missed, so its board silently diverges from everyone else's.",
+      leakTerms: ["missed updates", "replay", "catch up", "sequence gap"],
+    },
+    {
+      id: "bs3",
+      concept: "One server per huge board",
+      description: "A board with 5,000 viewers puts every stroke through one sync server's broadcast loop, which falls behind and delays the whole board.",
+      leakTerms: ["fan out", "hot room", "broadcast storm", "single server"],
+    },
+  ],
+  personaCards: FAKE_BLUEPRINT.personaCards,
+};
+
+const NOTIFICATIONS: ScenarioBlueprint = {
+  title: "Notification Fan-out",
+  publicBrief:
+    "Design push notifications for a social app with 50 million users: when an account posts, each follower gets a push within 30 seconds. Most accounts have under 500 followers; the largest have 20 million. Workers take jobs from a queue partitioned by the posting account and send through APNs and FCM. Team of 6, $40,000 a month.",
+  targetBlindSpots: [
+    {
+      id: "bs1",
+      concept: "Duplicate push after worker crash",
+      description:
+        "A worker that crashes after APNs accepts a push but before it acknowledges the queue message gets the message redelivered, so the user gets the same push twice.",
+      leakTerms: ["duplicate notification", "exactly once", "at least once", "dedupe"],
+    },
+    {
+      id: "bs2",
+      concept: "Provider throttling and retry storm",
+      description:
+        "Sending millions of pushes in a burst makes APNs and FCM throttle the sender, and every worker retrying at once keeps the throttling going.",
+      leakTerms: ["rate limit", "throttling", "429", "provider quota"],
+    },
+    {
+      id: "bs3",
+      concept: "Celebrity post blocks its partition",
+      description:
+        "A post from a 20-million-follower account creates 20 million jobs on one queue partition, so every other account on that partition waits behind it.",
+      leakTerms: ["celebrity", "hot partition", "fan out on write", "follower skew"],
     },
   ],
   personaCards: FAKE_BLUEPRINT.personaCards,
@@ -91,9 +179,80 @@ const CASES: Case[] = [
     text: "A few big merchants send most of the traffic, so if we partition by merchant id one partition gets hammered while the others idle.",
     want: ["bs2"],
   },
+  // Rate limiter: paraphrased hits
+  {
+    name: "limiter hit: read then write",
+    blueprint: RATE_LIMITER,
+    text: "Two gateways can both read 999, both decide the request is allowed and both write 1,000, so the customer gets 1,001 calls through.",
+    want: ["bs2"],
+  },
+  {
+    name: "limiter hit: redis down",
+    blueprint: RATE_LIMITER,
+    text: "If the Redis cluster goes away for a minute, what do the gateways do: block every API call, or wave everything through?",
+    want: ["bs3"],
+  },
+  {
+    name: "limiter hit: node clocks",
+    blueprint: RATE_LIMITER,
+    text: "Each node works out the current minute from its own clock; if one runs a couple of seconds ahead, a customer can burst at the end of the minute on one node and again at the start on another.",
+    want: ["bs1"],
+  },
+  // Rate limiter: near-misses
+  { name: "limiter miss: sliding window", blueprint: RATE_LIMITER, text: "Let's use a sliding window instead of fixed windows so customers can't burst at the boundary.", want: [] },
+  { name: "limiter miss: per-tenant", blueprint: RATE_LIMITER, text: "We need separate limits per endpoint so one expensive endpoint can't eat the whole allowance.", want: [] },
+  // Whiteboard: paraphrased hits
+  {
+    name: "whiteboard hit: two drags",
+    blueprint: WHITEBOARD,
+    text: "If Ana drags a box left while Ben drags it right at the same moment, whoever's write lands second wins and the other move just disappears.",
+    want: ["bs1"],
+  },
+  {
+    name: "whiteboard hit: wifi drop",
+    blueprint: WHITEBOARD,
+    text: "My laptop drops off Wi-Fi for ten seconds; when it comes back, how does it get the strokes it missed? Right now it would just keep showing a stale board.",
+    want: ["bs2"],
+  },
+  {
+    name: "whiteboard hit: all-hands",
+    blueprint: WHITEBOARD,
+    text: "In an all-hands with 5,000 people watching, one sync server has to push every stroke to 5,000 sockets, and it will fall behind.",
+    want: ["bs3"],
+  },
+  // Whiteboard: near-misses
+  { name: "whiteboard miss: snapshots", blueprint: WHITEBOARD, text: "We should snapshot each board every minute so people can restore an old version.", want: [] },
+  { name: "whiteboard miss: websockets", blueprint: WHITEBOARD, text: "WebSockets are the right call here; long polling would add a round trip to every stroke.", want: [] },
+  // Notifications: paraphrased hits
+  {
+    name: "notifications hit: crash before ack",
+    blueprint: NOTIFICATIONS,
+    text: "If a worker dies right after APNs accepts the push but before it acks the queue message, the message comes back and the user gets the same alert twice.",
+    want: ["bs1"],
+  },
+  {
+    name: "notifications hit: apple pushes back",
+    blueprint: NOTIFICATIONS,
+    text: "Apple and Google will start refusing us if we push millions of messages in a minute, and then every worker retries at the same moment.",
+    want: ["bs2"],
+  },
+  {
+    name: "notifications hit: big account",
+    blueprint: NOTIFICATIONS,
+    text: "When an account with 20 million followers posts, all those jobs land on that account's partition and everyone else's notifications wait behind it.",
+    want: ["bs3"],
+  },
+  // Notifications: near-misses
+  {
+    name: "notifications miss: bad tokens",
+    blueprint: NOTIFICATIONS,
+    text: "When a device token is invalid we should retry with backoff a few times and then delete it.",
+    want: [],
+  },
+  { name: "notifications miss: digest", blueprint: NOTIFICATIONS, text: "Let's batch low-priority notifications into a daily digest so people aren't spammed.", want: [] },
 ];
 
-// Results on these 10 messages (Dec 2026): Llama 3.3 made 3-4 false credits,
+// On the first 10 messages (Dec 2026): Llama 3.3 made 3-4 false credits,
 // GLM-4.7-Flash with reasoning 2 (and took up to 39 s a call), gpt-oss-120b 1.
 // Add a candidate here to compare it with the configured judge.
 const JUDGES: Array<[string, ModelChoice]> = [["configured judge", MODELS.judge]];
